@@ -81,9 +81,8 @@ def process_image_section(config_data: dict, label: str) -> None:
     file_iteration_number = f"{config_data['difference_image_iterations']:02d}"
 
     output_dir = f"{config_data['output_dir']}{label}"
-    files = [f"{output_dir}/{f}" for f in os.listdir(output_dir) if
-            f"d_{file_iteration_number}_{config_data['data_root']}" in f and f.endswith(".fits") and f[0].isalpha()]
-    files.sort()
+    # in input-image (time) order
+    files = utils.difference_image_files(config_data, output_dir, int(file_iteration_number))
 
     images = [photometry.Image(f) for f in files]
 
@@ -117,7 +116,7 @@ if __name__ == "__main__":
     #  Check for required config fields
     #
 
-    required_fields = ["data_dir", "data_root", "output_dir", "input_xrange", "input_yrange"]
+    required_fields = ["output_dir", "input_xrange", "input_yrange"]
     for f in required_fields:
         if f not in config_data.keys():
             raise ValueError(f"Missing field {f} in configuration file {sys.argv[1]}.")

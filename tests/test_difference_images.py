@@ -24,7 +24,7 @@ from functools import partial
 #from pstats import SortKey
 #import io
 
-from context import dazzle, utils
+from context import dazzle, utils, image_io
 
 
 def reduce_image_section(files: list[str], config_data: dict, input_xrange: tuple[int, int],
@@ -40,7 +40,8 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
     else:
         reference_image_range = (0, n_input_images)
 
-    images = [dazzle.Image(f, input_xrange, input_yrange) for f in files[:n_input_images]]
+    images = [dazzle.Image(f, input_xrange, input_yrange, dq_bad_flags=config_data.get("dq_bad_flags"))
+              for f in files[:n_input_images]]
 
     #
     # Compute the offset in pixels between each image and the first one.
@@ -54,6 +55,10 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
 
     # Used by dazzle/var_photometry.py
     np.savetxt(f'{output_dir}/offsets.txt', offsets, fmt='%.6f')
+
+    # Catalogue of the images for this section: names, times, dithers, ... and the WCS offsets
+    # measured at the centre of the section. Rewritten at the end with the final offsets.
+    write_section_catalogue(images, output_dir)
 
     expand_factor = config_data["expand_factor"]
 
@@ -110,6 +115,21 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
             #if iteration % 4 == 0:
             #    _ = dazzle.refine_offsets(images)
 
+    write_section_catalogue(images, output_dir)
+
+
+def write_section_catalogue(images: list, output_dir: str) -> None:
+    """FITS table output_dir/image_catalogue.fits: one row per image, in processing (time) order, with the
+    image metadata and its offset from the reference image: wcs_dx, wcs_dy from the WCS, and the offset in
+    use (dx_int + dx_sub, which differs from wcs_dx only if refine_offsets has been run)."""
+    image_io.write_image_catalogue(
+        f"{output_dir}/image_catalogue.fits", [im.meta for im in images],
+        extra_columns=dict(
+            wcs_dx=[im.wcs_offset[0] for im in images], wcs_dy=[im.wcs_offset[1] for im in images],
+            dx_int=[im.dx_int for im in images], dy_int=[im.dy_int for im in images],
+            dx_sub=[im.dx_subpix for im in images], dy_sub=[im.dy_subpix for im in images],
+            n_bad_pixels=[int(np.count_nonzero(im.inv_var == 0)) for im in images]))
+
 
 if __name__ == "__main__":
 
@@ -127,14 +147,7 @@ if __name__ == "__main__":
 
     config_data = utils.read_config(f"{os.path.dirname(__file__)}/{sys.argv[1]}")
 
-    #
-    #  Check for required config fields
-    #
-
-    required_fields = ["data_dir", "data_root", "output_dir", "input_xrange", "input_yrange"]
-    for f in required_fields:
-        if f not in config_data.keys():
-            raise ValueError(f"Missing field {f} in configuration file {sys.argv[1]}.")
+    # (read_config checks for the required fields)
 
     if "expand_factor" not in config_data.keys():
         config_data["expand_factor"] = 1.2
@@ -149,13 +162,31 @@ if __name__ == "__main__":
     #  Set up data
     #
 
-    files = [f"{config_data['data_dir']}/{f}" for f in os.listdir(config_data["data_dir"]) if
-             config_data["data_root"] in f and f.endswith(".fits")]
+    # From the file named by "image_list" (in the order listed) if the configuration gives one,
+    # otherwise every .fits file in "data_dir" whose name contains "data_root", sorted by name.
+    files = utils.input_image_files(config_data)
 
-    files.sort()
+    print(f"{len(files)} input images" + (f" from {config_data['image_list']}" if "image_list" in config_data else "") + ":")
+    for f in files:
+        print(f"  {f}")
 
-    print("Found files:")
-    print(files)
+    # Catalogue of all the input images (names, times, filters, visits, dither patterns, ...), written
+    # before any processing so that it can be checked. Only metadata is read here.
+    metas = [image_io.read_image_metadata(f) for f in files]
+    catalogue = image_io.write_image_catalogue(f"{config_data['output_dir']}/image_catalogue.fits", metas)
+    print(f"Image catalogue written to {config_data['output_dir']}/image_catalogue.fits")
+    for key in ("filter", "detector"):
+        values = sorted(set(catalogue[key]) - {""})
+        if len(values) > 1:
+            print(f"WARNING: the images have more than one {key}: {values}. Dazzle assumes one {key} per run.")
+    warning = image_io.check_time_order(metas)
+    if warning:
+        print(f"WARNING: {warning}")
+    if np.all(np.isfinite(catalogue["mjd_mid"])):
+        span = (catalogue["mjd_mid"][-1] - catalogue["mjd_mid"][0]) * 24
+        print(f"Times: MJD {catalogue['mjd_mid'][0]:.5f} to {catalogue['mjd_mid'][-1]:.5f} ({span:.2f} hours)")
+    else:
+        print("No exposure times found in the image headers.")
 
     #
     #   Set up image sections

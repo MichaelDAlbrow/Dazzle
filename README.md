@@ -9,6 +9,17 @@ The algorithms are described in the accompanying paper.
 
 [Albrow, M.D., 2025, AJ, 169, 297](https://iopscience.iop.org/article/10.3847/1538-3881/adc9a1)
 
+# Installation
+
+```bash
+git clone https://github.com/MichaelDAlbrow/Dazzle.git
+cd Dazzle
+pip install -e ".[roman]"     # or: pip install -e .   (without ASDF support)
+```
+
+The scripts in `tests/` use the repository copy of the package when run from the repository, and an installed
+copy otherwise.
+
 # Usage
 
 The tests directory contains sample scripts for running the package. Typically they would be run in the order:
@@ -47,6 +58,50 @@ Most of this is self explanatory. Setting image_splits = 4 means
 that the 4088 x 4088 images are split into 16 x (1022 x 1022)
 size, processed in parallel, and with the output sent to different 
 directories.
+
+# Input images from a list
+
+Instead of `"data_dir"` + `"data_root"`, the configuration can name a text file of input images:
+
+```json
+"image_list": "wfi_images.lst",
+"data_dir": "/path/to/images",
+```
+
+- One image per line, **in time order**; the first is the astrometric reference.
+- Blank lines and `#` comments are ignored; only the first item on a line is read, so extra columns are allowed.
+- Relative image paths are taken relative to `"data_dir"` if given, otherwise to the list file's directory.
+  A relative `"image_list"` path is relative to the configuration file.
+- File names must be unique (outputs are named after them); missing files are reported before anything runs.
+
+`test_detect.py` and `test_photometry.py` then read the difference images in the same order.
+Without `"image_list"` everything works as before.
+
+# Roman ASDF input, times and the image catalogue
+
+Input images may be Roman WFI Level-2 (`_cal.asdf`) files or FITS as before, chosen by file extension
+(`dazzle/image_io.py`). ASDF needs `roman_datamodels` (and `gwcs`), as installed on the Roman Research Nexus.
+
+- Pixels: `data` and `err`; pixels with any of the DQ flags in `"dq_bad_flags"` get zero weight.
+  Default: `DO_NOT_USE, SATURATED, DEAD, NON_SCIENCE, REFERENCE_PIXEL, NO_GAIN_VALUE, NO_FLAT_FIELD`
+  (`JUMP_DET` pixels are kept). Set e.g. `"dq_bad_flags": ["DO_NOT_USE", "SATURATED", "HOT"]` in the config.
+- WCS: the file's gwcs. Each image's offset from the reference is now measured at the centre of the section
+  being processed (with real distortion it varies across the detector).
+- Times: `meta.exposure.start_time` / `end_time` (UTC), mid-point = their mean.
+
+Outputs (all FITS):
+- `<output_dir>/image_catalogue.fits`: one row per input image, in processing order, written before any
+  processing: name, file, MJD start/mid/end, exposure time, filter, detector, program, visit and observation
+  ids, exposure number, dither pattern names, PA_V3, reference RA/Dec, `t_hours`. Warnings are printed if
+  the images mix filters or detectors, or are not in time order.
+- `<output_dir>_i_j/image_catalogue.fits`: the same per section, plus the offsets from the reference image
+  (`wcs_dx`, `wcs_dy`, `dx_int`, `dx_sub`, ...) and the number of zero-weight pixels.
+- Difference-image headers carry `SRCFILE`, `MJD-BEG`, `MJD-MID`, `MJD-END`, `EXPTIME`, `FILTER`, `DETECTOR`.
+  Output names are the input names with `.asdf` replaced by `.fits`.
+- `test_photometry.py` uses `MJD-MID` for the light-curve times (minutes from the first image) and adds an
+  `mjd_mid` column to the `.phot` files; it falls back to a fixed cadence only if the times are missing.
+
+`benchmarks/fits_to_roman_asdf.py` converts the simulated FITS images into Level-2 ASDF files for testing.
 
 # Changes since the paper version
 

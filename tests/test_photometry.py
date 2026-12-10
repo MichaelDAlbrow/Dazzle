@@ -223,7 +223,7 @@ if __name__ == "__main__":
 
     print(sys.argv)
 
-    config_data = utils.read_config(f"{os.path.dirname(os.path.abspath(__file__))}/{sys.argv[1]}")
+    config_data = utils.read_config(utils.find_config(sys.argv[1], __file__))
 
     config_data.setdefault("expand_factor", 1.2)
     config_data.setdefault("image_splits", 1)

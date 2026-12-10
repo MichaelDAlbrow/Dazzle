@@ -4,6 +4,20 @@ import numpy as np
 from astropy.io import fits
 
 
+def find_config(name: str, script_file: str) -> str:
+    """
+    Locate a configuration file given on the command line: as given (absolute, or relative to the
+    current directory), or else relative to the directory of the script (the original convention).
+    """
+    if os.path.isfile(name):
+        return os.path.abspath(name)
+    beside_script = os.path.join(os.path.dirname(os.path.abspath(script_file)), name)
+    if os.path.isfile(beside_script):
+        return beside_script
+    raise FileNotFoundError(f"Configuration file {name} not found in the current directory ({os.getcwd()}) "
+                            f"or beside the script ({os.path.dirname(os.path.abspath(script_file))}).")
+
+
 def read_config(config_file: str) -> dict:
     """
     Read a JSON configuration file.

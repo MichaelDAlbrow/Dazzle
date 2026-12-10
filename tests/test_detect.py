@@ -110,7 +110,7 @@ def process_image_section(config_data: dict, label: str) -> None:
 
 if __name__ == "__main__":
 
-    config_data = utils.read_config(f"{os.path.dirname(__file__)}/{sys.argv[1]}")
+    config_data = utils.read_config(utils.find_config(sys.argv[1], __file__))
 
     #
     #  Check for required config fields

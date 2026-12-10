@@ -4,6 +4,9 @@ import os
 # For parallel processing. Set this to 1 if you don't want parallel processing.
 #MAX_PARALLEL_PROCESSES = 1
 MAX_PARALLEL_PROCESSES = int(os.cpu_count() / 2)
+# Override with the environment variable DAZZLE_PROCESSES, e.g. to limit memory use: each process holds
+# one image section of every input image (roughly 50 bytes x section pixels x number of images).
+MAX_PARALLEL_PROCESSES = max(1, int(os.environ.get("DAZZLE_PROCESSES", MAX_PARALLEL_PROCESSES)))
 
 # solve_linear now spends its time inside multi-threaded BLAS. When several image sections are
 # processed in parallel, give each worker process its share of the cores rather than letting every
@@ -145,7 +148,7 @@ if __name__ == "__main__":
 
     print(sys.argv)
 
-    config_data = utils.read_config(f"{os.path.dirname(__file__)}/{sys.argv[1]}")
+    config_data = utils.read_config(utils.find_config(sys.argv[1], __file__))
 
     # (read_config checks for the required fields)
 

@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 
 if __name__ == "__main__":
 
-    config_data = utils.read_config(f"{os.path.dirname(__file__)}/{sys.argv[1]}")
+    config_data = utils.read_config(utils.find_config(sys.argv[1], __file__))
 
     required_fields = ["data_dir", "data_root", "output_dir", "input_xrange", "input_yrange"]
     for f in required_fields:

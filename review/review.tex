@@ -1,0 +1,415 @@
+\PassOptionsToPackage{obeyspaces}{url}
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue]{hyperref}
+
+\newcommand{\code}{\begingroup\def\UrlBreaks{\do\_\do\/\do\.\do\(\do\,}\urlstyle{tt}\Url}
+\setlength{\emergencystretch}{3em}
+\newcommand{\dz}{\textit{Dazzle}}
+\setlist{itemsep=2pt,topsep=4pt}
+
+\title{Review of \dz{}: paper, algorithms and code}
+\author{Claude (Fable 5.2), for Michael Albrow}
+\date{14 November 2026}
+
+\begin{document}
+\maketitle
+
+\noindent
+Reviewed: \url{https://github.com/MichaelDAlbrow/Dazzle} at commit \code{0c41791}, and the
+accompanying paper (\code{dazzle_paper.pdf}; Albrow 2025, AJ 169, 297). The optimised code,
+the tests and this document are in \code{~/Projects/Dazzle_cf5.2}.
+
+\section{Summary}
+
+The method is sound and the paper describes it accurately. The per-pixel Legendre representation
+makes the reference-image problem linear and local, and the code is a faithful, readable
+implementation of it. The review found two kinds of thing.
+
+\paragraph{Speed and memory.} The original code is already vectorised where it matters most, so
+the gains are moderate rather than dramatic. On a $512\times512$, 192-image test the
+reference/difference-image loop runs 3.4 times faster and uses 2.4 instead of 6.0\,GB; detection
+is 5 to 8 times faster; the position fit of the photometry is 10 times faster. All of these return
+the original results to rounding error (Section~\ref{sec:opt}).
+
+\paragraph{Correctness.} These matter more than the speed. In decreasing order of importance:
+\begin{enumerate}
+\item The flux uncertainty of Eq.~19, and of \code{fit_psf}, is too small by a factor
+      $\sqrt{\sum P^2}\approx0.4$. Formal error bars are therefore about 2.5 times too small, which
+      accounts for part of the gap between the points and the dashed line in Fig.~7.
+\item The photometry script renormalises the truncated PSF on every image, and the truncating
+      aperture is centred in the wrong place. Together these multiply each difference flux by a
+      dither-dependent factor with an rms of 0.9\%. In a simulation of bright events this
+      roughly doubles the scatter at magnified epochs (11 against 6 parts per thousand).
+\item The PSF is evaluated with $x$ and $y$ interchanged. Whether this is an error depends on the
+      orientation of the images, which I could not determine; a script is provided that decides it
+      from the data.
+\item The position fit is not robust: a cosmic ray or other outlier in the stamp captures it.
+\item The artifact mask of the detection stage also removes the cores of bright transients.
+\item Several smaller defects, listed in Sections~\ref{sec:findings} and~\ref{sec:minor}.
+\end{enumerate}
+
+\paragraph{What was not verified.} The Roman simulations of the paper could not be downloaded
+into the environment where this work was done, so every numerical statement below comes from a
+small simulator written for the purpose (\code{benchmarks/simulate.py}: the real W146 PSF from the
+repository, random dithers, Poisson noise, saturation, cosmic rays, injected PSPL events). It is
+not RomanISIM. Statements derived from reading the code are certain; effect sizes are indicative
+and should be re-measured on the real simulations. Nothing was run on your machine.
+
+\section{The algorithm and the paper}
+
+Three remarks on the method itself, none of which changes the paper's conclusions.
+
+\begin{itemize}
+\item \textbf{Weights.} The weights $1/\sigma^2$ come from the observed data, so they are correlated
+  with the noise: a pixel that fluctuates low receives a higher weight. This biases $R$ low, by an
+  amount that grows as the counts fall. Masking only positive residuals, and giving zero weight to
+  negative pixels (\code{mask[data < 0] = 0}), are two further one-sided selections. Recomputing
+  the variances from the model after the first iteration (the commented-out \code{im.noise} lines
+  suggest this was intended) would remove the first; I did not quantify any of them.
+\item \textbf{Pixels with little data.} A pixel beside a saturated star keeps only the
+  measurements taken when the star was far from it, so the sub-pixel coverage is one-sided and the
+  quartic is unconstrained over part of its domain. Such pixels have normal matrices with condition
+  numbers of $10^{10}$ to $10^{12}$ (the median is $5\times10^{2}$), and coefficients of up to
+  $10^{6}$\,e$^-$\,s$^{-1}$ against a saturation level of 2900. The resulting difference-image
+  values are meaningless, and the negative ones are never masked. A ridge term on the higher-order
+  coefficients, or flagging pixels by condition number, would be the proper fix. The new
+  \code{min_rows} option of \code{solve_linear} only partly helps.
+\item \textbf{Extended basis functions.} With $f=1.2$ the code adds the four edge neighbours but not
+  the diagonal ones, although about 4\% of images have a sample in a corner of the extended domain.
+  This is a small loss of constraint, not an error; \code{include_diagonal=True} adds them.
+\end{itemize}
+
+\noindent Points where the paper and the code differ:
+\begin{itemize}
+\item Section~3.6 gives the grid radius as 8. The script uses a radius of 3 for the fluxes and 4
+  for the stamp of the position fit, and \code{chi2_fit} truncates the PSF at 2 pixels.
+\item Section~3.5 says the threshold depends on the temporal kernel width; the script uses 4 for
+  all four widths.
+\item The detection kernels extend to $\pm\lceil\sigma\rceil$ samples only, so the ``Gaussian'' is cut off at
+  one sigma and is close to a boxcar of width $2\sigma+1$.
+\item Eq.~10 defines $D=T-R$ but Eq.~11 defines $D'=R-T$. The code is consistent with itself.
+\item The coefficients are stored for the mirrored coordinate $-(x-x_i)$, which is why
+  \code{evaluate_bipolynomial_basis} runs from $+0.5$ to $-0.5$. This is consistent throughout,
+  but Eq.~4 does not say so.
+\end{itemize}
+
+\section{Findings that affect results}\label{sec:findings}
+
+\subsection{The flux uncertainty (Eq.~19)}
+
+For $F=\sum P D/\sigma^2\,/\sum P^2/\sigma^2$ with independent pixel noise,
+\begin{equation}
+  \sigma_F^2 = \frac{1}{\sum_{lm} P_{lm}^2/\sigma_{lm}^2},
+\end{equation}
+whereas Eq.~19 and \code{fit_psf} have $\sum P^2$ in the numerator. With uniform noise
+$\sigma$ the correct result is $\sigma^2/\sum P^2$ and Eq.~19 gives $\sigma^2$. A Monte-Carlo test
+with the W146 PSF (\code{benchmarks/check_error_formula.py}, 20\,000 trials) confirms it:
+
+\begin{center}
+\begin{tabular}{rccc}
+\toprule
+radius & empirical s.d. & $1/\sqrt{\sum P^2/\sigma^2}$ & Eq.~19 \\
+\midrule
+3 & 2.410 & 2.409 & 0.944 \\
+5 & 2.506 & 2.501 & 0.924 \\
+8 & 2.553 & 2.579 & 0.908 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent On the simulated difference images the baseline fluxes divided by the corrected
+uncertainties have a standard deviation of 1.1 for faint stars; divided by the original ones, 2.8.
+The paper notes that the error bars underestimate the scatter, and this is part of the reason.
+\code{fit_psf} now returns the correct value. \code{fit_psf_base} had a related slip (1 in place
+of $\sum 1/\sigma^2$ in the normal matrix), also corrected.
+
+\subsection{Renormalising the truncated PSF, and the position of the aperture}
+
+\code{phot_multiple} sets the PSF to zero beyond \code{aperture_radius} and then divides it by
+its sum, separately for each image. The sum of a PSF truncated by a hard circle on a pixel grid
+depends on where the star falls within its pixel, so each flux is multiplied by a factor that
+changes with the dither. In addition the circular mask is built from \code{meshgrid} arrays laid out
+$[y,x]$ and applied to a stamp laid out $[x,y]$. The aperture is thereby centred on the star's
+position with the $x$ and $y$ sub-pixel phases interchanged, up to 0.7 pixel away. Computed
+directly from the PSF grid:
+
+\begin{center}
+\begin{tabular}{rcc}
+\toprule
+radius & rms of the truncated sum, as coded & with a centred aperture \\
+\midrule
+3 & 8.9 ppt & 3.6 ppt \\
+5 & 1.3 ppt & 1.1 ppt \\
+8 & 0.6 ppt & 0.5 ppt \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent This is multiplicative on the difference flux, so it does not affect the baseline but
+grows with magnification. In a simulation of twelve bright events (baseline 300 to 900
+e$^-$\,s$^{-1}$, peak magnification 3.4, no cosmic rays) the fractional scatter of the difference
+flux at magnified epochs was 11 to 12 ppt with the original conventions, 7 to 8 with the aperture
+centred, and 6 without the renormalisation. This is a plausible contributor to the excess scatter
+of the magnified points for bright stars in Fig.~7, which the paper attributes to PSF positioning
+and saturation. \code{photometry_stack(..., normalize="none")} and \code{fit_star} leave the PSF on
+its own normalisation; the aperture is now centred unless \code{LEGACY_APERTURE_MASK} is set.
+
+\subsection{Orientation of the PSF}\label{sec:orient}
+
+The \dz{} arrays are indexed $[x,y]$ (the FITS array transposed), and the calls are
+\code{psf_grid.evaluate(yy, xx, 1.0, y_0, x_0).T}. The model's $x$ axis therefore receives
+\dz{}'s $y$ coordinate: the PSF is transposed relative to the image, and the detector position
+used to interpolate the grid is transposed too. For an STPSF grid and images in the usual
+orientation that is wrong. The W146 PSF differs from its transpose by 4 to 5\% rms.
+
+I cannot tell from the code whether the simulated images share the orientation of the PSF grid, so
+the original behaviour is kept as the default (\code{photometry.SWAP_PSF_AXES = True}).
+\code{benchmarks/check_psf_orientation.py} fits a set of detected transients both ways and
+compares $\chi^2$. On simulations made with each orientation it chose correctly for 12 of 12
+events, with mean reduced $\chi^2$ of 17 against 31. The effect on the photometry is small
+(position errors of 0.002 against 0.005 pixel, and a few per cent in scatter), so this is worth
+one run of the script rather than concern.
+
+\subsection{Robustness of the position fit}
+
+\code{chi2_fit_stack} sums $\chi^2$ over a $9\times9$ stamp that is centred on the pixel nearest
+the trial position, with the PSF set to zero beyond 2 pixels. Two consequences follow. The
+objective is discontinuous, because the stamp jumps by a pixel as the position moves. And every
+outlier anywhere in the stamp contributes at full weight, because the \code{INV_VAR} extension of
+the difference images does not include the outlier mask. The fit therefore prefers positions
+whose stamps exclude the outliers.
+
+With cosmic rays at $2\times10^{-4}$ per pixel per image the original fit put the twelve
+simulated events 2.1 to 2.4 pixels (rms) from their true positions, against 0.02 without cosmic
+rays, and the light curves were unusable. The paper's simulations presumably contain no such
+outliers, which is why this did not show.
+
+\code{photometry.fit_star} replaces the objective by the reduction in $\chi^2$ due to the PSF,
+$-\sum_k(\sum PD/\sigma^2)^2/\sum P^2/\sigma^2$. This equals $\chi^2$ over a fixed pixel set up
+to a constant, involves only pixels under the PSF, and is continuous. It then rejects pixels
+that disagree with the fit and repeats. One further change proved necessary: the position is
+determined from the images around the detected peak only. Any such objective rewards flux of
+either sign in every image, so over the whole series a faint transient loses to the persistent
+residuals of a bright neighbour. With these changes the same cosmic-ray data give positions to
+0.003 to 0.008 pixel and the same photometric scatter as the clean data (29 ppt, against 140).
+
+\subsection{Detection}
+
+\begin{itemize}
+\item \textbf{The artifact mask removes bright transients.} \code{romanisim_artifacts_mask} thresholds
+  a filtered $D/\sigma^2$ at 100. For Poisson-limited pixels $D/\sigma^2\simeq t_{\rm exp}\,\Delta F/F$,
+  and a single bright pixel gives a response of twice that, so with $t_{\rm exp}=146$\,s any pixel
+  whose flux rises by more than about a third is masked, together with its neighbours. In the
+  simulation the peak pixels of all the events examined were masked at peak, and 13\% of the pixels of
+  that image. Detection then relies on the wings and on epochs away from the peak. The statistic
+  is also not dimensionless: its noise scales as $1/\sigma$, so in a low-background field it would
+  mask a large fraction of all pixels.
+\item \textbf{The filter is a flux threshold, not a significance.} The same threshold therefore
+  means different things beside a bright star and in a faint region, and for different kernel widths.
+\item \textbf{Frame of the detections.} Positions are returned in the frame of the padded stack,
+  which is displaced from the reference frame by the largest positive integer dither.
+  \code{test_photometry.py} uses them as reference-frame positions; the $\pm2$ pixel grid search
+  absorbs the difference when it is 2 pixels or less.
+\end{itemize}
+
+\noindent \code{detect.detect_variables_matched_filter} is offered as an alternative. It computes
+$S=\sum K D/\sigma^2\,/\sqrt{\sum K^2/\sigma^2}$, which has unit variance under pure noise for any
+kernel width and noise level, with each pixel's $D/\sigma$ limited to $\pm5$ so that a single-pixel,
+single-image outlier cannot reach the threshold on its own. On the $512\times512$ simulation with
+cosmic rays:
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+ & $\sigma_t=2$ & 4 & 8 & 16 \\
+\midrule
+Original filter, threshold 4: recovered of 12 (spurious) & 7 (5) & 4 (2) & 3 (0) & 0 (0) \\
+Matched filter, $S>20$: recovered of 12 (spurious)       & 12 (0) & 12 (0) & 12 (0) & 12 (0) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The comparison is not on equal terms, since the threshold of 4 was tuned for the Roman
+simulations and not for mine. The distribution of $S$ away from events is also wider than a unit
+Gaussian (spurious peaks reach $S\approx15$, from residuals of bright stars), so the threshold must
+be set empirically. The original filter is unchanged and remains the default in the scripts.
+
+\subsection{Reference construction and offsets}
+
+\begin{itemize}
+\item \textbf{Out-of-range read at the lower edge.} The driver leaves one pixel of margin for the
+  neighbour rows at the upper edge of the output range but none at the lower edge. When the image
+  with the most negative integer dither also has a sub-pixel dither below $0.5f-1$, \code{data_matrix}
+  slices from index $-1$ and fails with a broadcasting error. This happened on the first simulated
+  data set. The driver now leaves the margin, and \code{solve_linear} checks the ranges.
+\item \textbf{\code{refine_offsets}.} (i) The derivative omits the factor $1/f$ from the chain
+  rule, so each call applies $1/f$ of the correction: with 0.03-pixel errors injected, the first
+  correction had an rms of 0.0236 pixel originally and 0.0284 after the fix. (ii) The function sets
+  \code{vmask_delta} to an all-False array ``to force a new construction'', but that makes
+  \code{solve_linear} recompute only the border, so the reference is not rebuilt with the new
+  offsets. (iii) Masked outliers are included in the sums. All three are fixed. The final offset
+  error was 0.007 pixel either way, so the practical effect of (i) and (ii) is slower convergence.
+\item \textbf{\code{grad_legendre}}, order 5: $-4200x$ should be $-420x$ (unused while
+  \code{POLY_ORDER} is 5).
+\item \textbf{\code{Image}} applies \code{x_range} to FITS $y$ and \code{y_range} to FITS $x$. For
+  square sections this only transposes the section labels, but \code{test_photometry.py} then passes
+  the transposed section origin to the PSF model. Fixed; note that section \code{_i_j} is now the
+  transpose of the original \code{_i_j}.
+\end{itemize}
+
+\section{Optimisations}\label{sec:opt}
+
+\subsection{What was done}
+
+\begin{description}[leftmargin=1.2em,style=nextline]
+\item[\code{solve_linear}]
+  The design matrix $X$ is common to all pixels, so
+  $\mathrm{vec}(X^{T}W_pX)=W_{p\cdot}\,Q$ with $Q_r$ the 325 distinct products of the entries of
+  row $r$ of $X$. One matrix product therefore builds the normal matrices of a batch of pixels,
+  and one LAPACK call solves the batch. Pixels are gathered in chunks of 2048 directly from the
+  images, so the two $(n_x,n_y,6n)$ arrays of the original are never formed. The explicit inverse
+  (\code{solve(A, I)}) is replaced by a direct solve. On later iterations the changed-pixel mask is
+  built by dilating the per-image mask changes, without rebuilding everything else.
+\item[\code{evaluate_bipolynomial_basis}, \code{make_difference_images}]
+  The per-pixel loop and the three unoptimised \code{einsum} calls become matrix products. The
+  driver now evaluates the oversampled image once, at the end, rather than at every iteration.
+\item[Storage]
+  The original keeps the FITS arrays as read: big-endian and non-contiguous after the transpose,
+  which slows every later operation. They are now native, contiguous \code{float32}. Products are
+  written as \code{float32} and masks as \code{uint8} (the originals were all \code{float64}).
+\item[Detection]
+  The three-dimensional Gaussian is separable, and the two spatial passes are shared between the
+  temporal widths. The artifact and saturation masks use separable filters. The full-size
+  \code{float64} edge mask is replaced by slicing.
+\item[Photometry]
+  \code{StarPSF} interpolates the PSF grid once per star and evaluates all 192 stamps in one call
+  through cubic B-spline coefficients. \code{StackFitter} holds cut-outs of the stack, so one
+  $\chi^2$ evaluation involves no Python loop over images.
+\item[Stacking logic]
+  The conditions deciding which neighbour rows an image contributes were written out three times
+  (design, data and inverse-variance matrices). They are now defined once, in \code{_stack_rows}.
+\end{description}
+
+\subsection{Measurements}
+
+$512\times512$ pixels, 192 images, six iterations, on a 2-core Xeon at 2.3\,GHz with NumPy 2.5,
+SciPy 1.18 and photutils 3.1. Times in seconds unless stated.
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+Stage & Original & Optimised & Ratio \\
+\midrule
+\code{solve_linear} (6 calls) & 55.0 & 9.2 & 6.0 \\
+\code{evaluate_bipolynomial_basis} (6 calls) & 7.7 & 3.1 & 2.5 \\
+\code{make_difference_images}, including writing & 35.2 & 15.6 & 2.3 \\
+Whole reference/difference loop & 99.4 & 29.3 & 3.4 \\
+Peak memory & 5.95 GB & 2.44 GB & 2.4 \\
+Output on disk & 2.1 GB & 0.87 GB & 2.4 \\
+\midrule
+Detection, four temporal widths (\code{float64}) & 32.6 & 6.2 & 5.3 \\
+Detection (\code{float32}) & & 4.1 & 8.0 \\
+\midrule
+One evaluation of the stack $\chi^2$ & 41.5 ms & 1.7 ms & 25 \\
+\code{optimize_position_stack}, per star & 3.77 & 0.38 & 10 \\
+Light curve, per star & 13.2 ms & 2.8 ms & 5 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The gains in the first block are limited because the original inner loop already spends
+its time in BLAS, at about 50\,$\mu$s per pixel. What remains after optimisation is dominated by
+writing files. The memory saving is the more useful result in practice: the two stacked arrays of
+the original grow as $n_xn_yn$ and reach about 4\,GB for one $1022\times1022$ section, in each of
+the parallel processes. The photometry timings of the original depend on the photutils version;
+recent versions evaluate the gridded model much faster than older ones, so the ratio may be
+larger on your installation.
+
+Because \code{solve_linear} now runs in multi-threaded BLAS, the driver limits the BLAS threads of
+each worker process so that processes times threads does not exceed the number of cores.
+
+\subsection{Equivalence with the original}
+
+\begin{itemize}
+\item \textbf{Coefficients.} Median relative difference $3\times10^{-19}$, 99.9th percentile
+  $4\times10^{-18}$. Nine of 256\,036 pixels differ by more than $10^{-8}$: two clusters beside the
+  saturated stars, where the equations are ill-conditioned and neither answer means anything. Six of
+  $5\times10^{7}$ outlier-mask pixels differ as a result.
+\item \textbf{Detection.} Identical peak lists for all four widths, values equal to $10^{-15}$;
+  the \code{float32} run gives the same peaks.
+\item \textbf{Photometry} (with the original conventions selected). Stack $\chi^2$ equal to
+  $5\times10^{-6}$; fitted positions equal to $6\times10^{-6}$ pixel; fluxes equal to within 3\% of
+  an error bar. The residual difference arises because the grid interpolation is done once per star
+  rather than once per image.
+\end{itemize}
+
+\section{Smaller points}\label{sec:minor}
+
+\begin{itemize}
+\item \code{test_photometry.py} lists the \code{detected_variables} sub-directory for the
+  \code{d_} difference images, which are written to its parent. The script as committed finds no
+  images unless they are copied there.
+\item \code{psf_grid} is a module-level variable defined under \code{__main__} and used inside the
+  worker function. That works with the fork start method (Linux) but not with spawn, the default on
+  macOS. The grid is now read inside each worker.
+\item \code{save_variables} tests for the output file without its \code{.txt} extension, so it always
+  rewrites the file, and it writes the filtered value with an integer format.
+\item \code{display_detected_stars} tests \code{sources is QTable}, which is never true for a table.
+\item \code{plot_variables} uses \code{images[144]} unconditionally.
+\item The mask is rebuilt from scratch at each iteration rather than accumulated, so the number of
+  changed pixels need not reach zero (495 at the last iteration here). If it does reach zero early,
+  the driver writes no difference images at all, because the writing is inside the same condition.
+\item \code{phot_multiple} prints the coordinate grids and the PSF for every image of every star.
+\item \code{fit_ulens} starts from a fixed $t_0=2180$ and $t_E=5$; the updated script tries several
+  starting points and takes the peak time from the data.
+\item \code{read_config} omitted the \code{f} prefix on its error message.
+\end{itemize}
+
+\section{Suggestions not implemented}
+
+\begin{itemize}
+\item Regularise, or flag by condition number, the pixels beside saturated stars.
+\item Recompute the weights from the model, and mask symmetrically, to remove the low bias of $R$.
+\item Write the outlier mask into the difference-image files in a form the photometry can use.
+  It cannot simply be multiplied into \code{INV_VAR}, because it also flags the transients.
+\item Replace the artifact mask by a dimensionless ($D/\sigma$) statistic, or by the clipping used in
+  the matched filter.
+\item Gauss--Newton with analytic PSF derivatives would converge in a few steps where
+  Nelder--Mead takes about a hundred evaluations. After vectorisation the fit takes 0.4\,s per
+  star, so I left it.
+\item The normal matrix of each pixel depends on the weights only through 81 moments (the products
+  of Legendre polynomials span degree 8 in each coordinate). Using them would cut the largest
+  remaining matrix product by a factor of four, for a modest further gain in \code{solve_linear}.
+\end{itemize}
+
+\section{Files}
+
+\begin{center}
+\begin{tabular}{p{0.44\textwidth}p{0.48\textwidth}}
+\toprule
+\code{dazzle/} & the optimised package; same module and function names \\
+\code{tests/} & the three driver scripts, updated \\
+\code{benchmarks/simulate.py} & the simulator \\
+\code{benchmarks/run_reference.py}, \code{benchmarks/compare_reference.py} & reference loop, original against new \\
+\code{benchmarks/test_equivalence.py} & detection and photometry, original against new \\
+\code{benchmarks/photometry_experiments.py} & accuracy of the photometry variants \\
+\code{benchmarks/check_psf_orientation.py} & the test of Section~\ref{sec:orient} \\
+\code{benchmarks/check_error_formula.py} & the Monte-Carlo test of Eq.~19 \\
+\code{README.md} & commands to reproduce everything above \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Three things change results relative to the original and are on by default: the corrected
+flux uncertainty, the centred aperture, and the use of \code{fit_star} in \code{tests/test_photometry.py}
+(set \code{USE_FIT_STAR = False} for the original algorithm). The PSF orientation is unchanged
+until you have run the check.
+
+\end{document}

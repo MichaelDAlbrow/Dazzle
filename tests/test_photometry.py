@@ -2,10 +2,9 @@ import sys
 import os
 import numpy as np
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-
-from astropy.io import fits
-from photutils.psf import GriddedPSFModel
 
 from scipy.optimize import curve_fit
 
@@ -15,8 +14,23 @@ from functools import partial
 from context import utils, photometry
 
 # For parallel processing. Set this to 1 if you don't want parallel processing.
-# max_parallel_processes = 1
+# MAX_PARALLEL_PROCESSES = 1
 MAX_PARALLEL_PROCESSES = int(os.cpu_count() / 2)
+
+# True : photometry.fit_star (position from the images around the detected peak, outlier rejection,
+#        centred aperture, no per-image renormalisation of the PSF, corrected uncertainties).
+# False: the algorithm of the original script (optimize_position_stack on all images, PSF truncated at
+#        aperture_radius and renormalised on every image), evaluated with the vectorised code.
+USE_FIT_STAR = True
+
+# Orientation of the PSF grid relative to the images. True is what the original code did.
+# Run benchmarks/check_psf_orientation.py on your difference images to find out which is right.
+photometry.SWAP_PSF_AXES = True
+
+CADENCE = 15.0  # minutes
+
+# Light curves with fewer valid (finite) flux measurements than this are not saved, plotted or fitted.
+MIN_VALID_EPOCHS = 10
 
 
 def ulens_model1(t: np.ndarray, u0: float, t0: float, tE: float, base_flux: float) -> np.ndarray:
@@ -32,284 +46,166 @@ def ulens_model2(t: np.ndarray, u0: float, t0: float, tE: float, base_flux: floa
 
 
 def fit_ulens(t: np.ndarray, f: np.ndarray, err_f: np.ndarray, params_guess: list[float] = None) -> list[float]:
-    """Fit ulens model to given data."""
-    print(f)
-    good = ~np.isnan(f)
-    if params_guess is None:
-        params_guess = [0.01, 2180, 5.0, np.max(f[good])]
-    params, cov = curve_fit(ulens_model1, t[good], f[good], p0=params_guess, sigma=err_f[good], absolute_sigma=True)
-    params = params.tolist()
-    params.append(0.0)
-    params, cov = curve_fit(ulens_model2, t[good], f[good], p0=params, sigma=err_f[good], absolute_sigma=True)
+    """Fit ulens model to given data. Unless a starting point is given, several starting values of
+    (u0, tE) are tried and the fit with the lowest chi^2 is returned."""
+    good = np.isfinite(f) & np.isfinite(err_f) & (err_f > 0)
+    if np.count_nonzero(good) < MIN_VALID_EPOCHS:
+        raise RuntimeError(f"only {np.count_nonzero(good)} valid epochs; not fitting a PSPL model")
+    t, f, err_f = t[good], f[good], err_f[good]
+    if params_guess is not None:
+        guesses = [params_guess]
+    else:
+        guesses = [[u0, t[np.argmax(f)], tE, np.max(f) * u0] for u0 in (0.01, 0.1) for tE in (5.0, 50.0, 500.0)]
 
-    return params, cov
+    best = None
+    for guess in guesses:
+        try:
+            params, cov = curve_fit(ulens_model1, t, f, p0=guess, sigma=err_f, absolute_sigma=True)
+            params, cov = curve_fit(ulens_model2, t, f, p0=params.tolist() + [0.0], sigma=err_f, absolute_sigma=True)
+        except (RuntimeError, ValueError, TypeError):
+            continue
+        chi2 = np.sum(((f - ulens_model2(t, *params)) / err_f) ** 2)
+        if np.isfinite(chi2) and (best is None or chi2 < best[0]):
+            best = (chi2, params, cov)
 
+    if best is None:
+        raise RuntimeError("PSPL fit did not converge")
 
-def test_single():
-    #
-    # Test of fitting PSF to single image
-    #
-
-    print("Single image test ...")
-
-    with fits.open(f"{config_data['output_dir']}/d_02_synthpop_test18_t0144.fits") as f:
-        d_im = f[0].data.T
-        d_im_inv_var = f[1].data.T
-        hdr = f[0].header
-        dx_int = hdr["DX_INT"]
-        dy_int = hdr["DY_INT"]
-        dx_sub = hdr["DX_SUB"]
-        dy_sub = hdr["DY_SUB"]
-
-    x0, y0 = 459, 660
-    rad = 5
-
-    x0 += dx_int
-    y0 += dy_int
-
-    x = np.arange(x0 - rad, x0 + rad + 1)
-    y = np.arange(y0 - rad, y0 + rad + 1)
-
-    xx, yy = np.meshgrid(x, y)
-
-    print("data grid from", x[0], y[0])
-    pos = photometry.optimize_position(d_im[x[0]:x[-1] + 1, y[0]:y[-1] + 1],
-                                       d_im_inv_var[x[0]:x[-1] + 1, y[0]:y[-1] + 1], psf_grid, xx, yy,
-                                       (x0 + dx_sub, y0 + dy_sub))
-
-    print("pos - (dx_int, dy_int)", pos[0] - dx_int, pos[1] - dy_int)
-
-    z = psf_grid.evaluate(yy, xx, 1.0, pos[1], pos[0])
-    z /= np.sum(z)
-
-    flux, err_flux = photometry.fit_psf(z, d_im[x[0]:x[-1] + 1, y[0]:y[-1] + 1],
-                                        d_im_inv_var[x[0]:x[-1] + 1, y[0]:y[-1] + 1])
-
-    print(f"Flux = {flux} +/- {err_flux}.")
-
-    fig, ax = plt.subplots(1, 3, figsize=(20, 6))
-
-    d_min = np.min(d_im[x[0]:x[-1] + 1, y[0]:y[-1] + 1])
-    d_max = np.max(d_im[x[0]:x[-1] + 1, y[0]:y[-1] + 1])
-
-    cm1 = ax[0].imshow(z, origin='lower', extent=[y[0] - 0.5, y[-1] + 0.5, x[0] - 0.5, x[-1] + 0.5])
-    cm2 = ax[1].imshow(d_im[x[0]:x[-1] + 1, y[0]:y[-1] + 1], origin='lower', vmin=-50, vmax=50,
-                       extent=[y[0] - 0.5, y[-1] + 0.5, x[0] - 0.5, x[-1] + 0.5])
-    _ = ax[2].imshow(d_im[x[0]:x[-1] + 1, y[0]:y[-1] + 1] - flux * z, origin='lower', vmin=-50, vmax=50,
-                     extent=[y[0] - 0.5, y[-1] + 0.5, x[0] - 0.5, x[-1] + 0.5])
-
-    ax[0].title.set_text('PSF')
-    ax[1].title.set_text('Difference Image')
-    ax[2].title.set_text('Residual')
-
-    plt.colorbar(cm1, ax=ax, location="left")
-    plt.colorbar(cm2, ax=ax, location="right")
-
-    plt.savefig(f"{config_data['output_dir']}/phot_test_single.png")
+    return best[1], best[2]
 
 
-def phot_multiple(images: list[photometry.Image], positions: np.ndarray, psf_grid: GriddedPSFModel,
-                  image_offset: (int, int) = (0, 0),
-                  root_out: str = "var",
-                  position_convergence_size: int = 6, aperture_radius: int = 5,
-                  make_image_plots: bool = False, plot_aperture_photometry: bool = False,
-                  plot_ulens_model: bool = False, make_stamps: bool = False, direct_images: list[np.ndarray] = None):
-    """Fit PSFs to image stack at given positions."""
+def phot_multiple(images: list[photometry.Image], detections: np.ndarray, psf_grid, timescale: float,
+                  image_offset: (int, int) = (0, 0), root_out: str = "var",
+                  position_convergence_size: int = 4, aperture_radius: int = 3,
+                  plot_ulens_model: bool = False, make_stamps: bool = False) -> None:
+    """
+    Fit PSFs to the image stack for each detection.
+
+    detections has columns (image index of peak, x, y, ...) as written by test_detect.py, with x and y
+    in the frame of the detection stack, which is displaced from the reference frame by the largest
+    integer dither. (The original script used these coordinates as if they were in the reference frame
+    and relied on the +/- 2 pixel grid search to absorb the difference.)
+    """
 
     print("Multiple image photometry ...")
 
-    for m in range(len(positions)):
+    dx_max = max(im.dx_int for im in images)
+    dy_max = max(im.dy_int for im in images)
+    shape = images[0].data.shape
+    t = np.arange(len(images)) * CADENCE
 
-        if not os.path.exists(f"{root_out}_{m:04d}_lightcurve.png"):
+    for m, det in enumerate(np.atleast_2d(detections)):
 
-            # These must be int not float
-            initial_ref_pos = (int(positions[m, 0]), int(positions[m, 1]))
+        if os.path.exists(f"{root_out}_{m:04d}_lightcurve.png"):
+            continue
 
-            if positions[m, 0] < 10 or positions[m, 1] < 10 or positions[m, 0] > images[0].data.shape[0] - 10 or \
-                    positions[m, 1] > images[0].data.shape[1] - 10:
-                continue
+        k_peak = int(det[0])
+        ref_pos = (int(det[1]) - dx_max, int(det[2]) - dy_max)
 
-            ref_pos = photometry.optimize_position_stack(images, initial_ref_pos, psf_grid, position_convergence_size,
-                                                         image_offset=image_offset)
+        if not (10 <= ref_pos[0] <= shape[0] - 10 and 10 <= ref_pos[1] <= shape[1] - 10):
+            continue
 
-            x0 = ref_pos[0]
-            y0 = ref_pos[1]
+        try:
+            if USE_FIT_STAR:
+                half = max(5, int(np.ceil(2.5 * timescale)))
+                epochs = np.arange(max(0, k_peak - half), min(len(images), k_peak + half + 1))
+                r = photometry.fit_star(images, psf_grid, ref_pos, rad=position_convergence_size + 1,
+                                        fit_radius=aperture_radius, image_offset=image_offset, epochs=epochs)
+                pos = r["position"]
+            else:
+                pos = photometry.optimize_position_stack(images, ref_pos, psf_grid, position_convergence_size,
+                                                         image_offset=image_offset, verbose=False)
+                r = photometry.photometry_stack(images, psf_grid, pos, aperture_radius, image_offset=image_offset,
+                                                normalize="stamp")
+        except ValueError as e:
+            print(f"Detection {m}: {e}")
+            continue
 
-            flux = np.zeros(len(images))
-            err_flux = np.zeros(len(images))
-            aperture_flux = np.zeros(len(images))
-            err_aperture_flux = np.zeros(len(images))
+        flux, err_flux = r["flux"], r["err_flux"]
+        n_valid = int(np.count_nonzero(np.isfinite(flux)))
+        if n_valid < MIN_VALID_EPOCHS:
+            # Typically a detection on the residuals of a saturated star, where the central pixel has
+            # no weight in most images. Nothing useful can be measured.
+            print(f"Detection {m}: position ({pos[0]:.3f}, {pos[1]:.3f}), only {n_valid} valid epochs; skipped")
+            continue
+        print(f"Detection {m}: position ({pos[0]:.3f}, {pos[1]:.3f}), {n_valid} valid epochs, "
+              f"peak flux {np.nanmax(flux):.2f}")
 
-            columns_per_page = 2
-            rows_per_page = 10
-            images_per_page = columns_per_page * rows_per_page
+        if make_stamps:
+            for i in range(len(images)):
+                utils.write_as_fits(f"{root_out}_{m:04d}_{i:04d}_stamp_diff.fits", r["data"][i])
+                utils.write_as_fits(f"{root_out}_{m:04d}_{i:04d}_stamp_pdiff.fits",
+                                    r["data"][i] - np.nan_to_num(flux[i]) * r["psf"][i])
 
-            if direct_images is None:
-                direct_images = ["" for im in images]
+        np.savetxt(f"{root_out}_{m:04d}.phot",
+                   np.vstack((t, flux, err_flux, r["aperture_flux"], r["chi2"], r["n_pix"])).T,
+                   fmt='%10.4f   %12.4f   %12.4f   %12.4f   %12.4f   %4d',
+                   header=f"position {pos[0]:.4f} {pos[1]:.4f}\nt  flux  err_flux  aperture_flux  chi2  n_pix")
 
-            for i, ims in enumerate(zip(images, direct_images)):
+        fig, ax = plt.subplots(2, 1, figsize=(9, 8))
 
-                im, direct_im = ims
+        ax[0].errorbar(t, flux, err_flux, fmt=".", c='b')
 
-                if make_image_plots:
+        imax = int(np.nanargmax(flux))
+        ind_range = np.arange(max(0, imax - 10), min(len(images), imax + 11))
 
-                    counter = i % images_per_page
-                    page = i // images_per_page
+        if plot_ulens_model:
 
-                    if counter == 0:
-                        fig, ax = plt.subplots(rows_per_page, 3 * columns_per_page, figsize=(20, 30))
+            try:
+                params, cov = fit_ulens(t, flux, err_flux)
+            except (RuntimeError, ValueError, TypeError) as e:
+                print(f"Detection {m}: PSPL fit failed ({e})")
+                params = None
 
-                    row = counter % rows_per_page
-                    col = counter // rows_per_page
+            if params is not None:
+                tt = np.linspace(t[0], t[-1], 1001)
+                ax[0].plot(tt, ulens_model2(tt, *params), 'r')
+                tt_zoom = np.linspace(t[ind_range][0], t[ind_range][-1], 1001)
+                ax[1].plot(tt_zoom, ulens_model2(tt_zoom, *params), 'r')
 
-                xpos = x0 + im.dx_int + im.dx_sub
-                ypos = y0 + im.dy_int + im.dy_sub
+        ax[1].errorbar(t[ind_range], flux[ind_range], err_flux[ind_range], fmt=".", c="b")
 
-                xgrid = np.rint(xpos).astype(int)
-                ygrid = np.rint(ypos).astype(int)
+        for axis in ax:
+            axis.tick_params(axis='y', which='both', direction='in', right=True)
+            axis.tick_params(axis='x', which='both', direction='in', top=True)
+            axis.set_xlabel('Time (min)')
+            axis.set_ylabel('Flux')
 
-                x = np.arange(xgrid - aperture_radius, xgrid + aperture_radius + 1)
-                y = np.arange(ygrid - aperture_radius, ygrid + aperture_radius + 1)
-                xx, yy = np.meshgrid(x + image_offset[0], y + image_offset[1])
-
-                pos = (xpos, ypos)
-
-                z = psf_grid.evaluate(yy, xx, 1.0, pos[1] + image_offset[1], pos[0] + image_offset[0]).T
-
-                print("xpos, ypos, image_offset, xx, yy, z", xpos, ypos, image_offset, xx, yy, z)
-
-                z[(xx - xpos - image_offset[0]) ** 2 + (yy - ypos - image_offset[1]) ** 2 > aperture_radius ** 2] = 0.0
-
-                z /= np.sum(z)
-
-                flux[i], err_flux[i] = photometry.fit_psf(z, im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1],
-                                                          im.inv_var[x[0]:x[-1] + 1, y[0]:y[-1] + 1])
-                if im.inv_var[xgrid, ygrid] < 1e-6:
-                    flux[i] = np.nan
-
-                if plot_aperture_photometry:
-                    aperture_flux[i] = np.sum(im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1])
-                    err_aperture_flux[i] = np.sqrt(aperture_flux[i])
-
-                if make_image_plots:
-
-                    d_max = 0.5 * np.max([np.max(im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1]),
-                                          -np.min(im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1])])
-
-                    _ = ax[row, 3 * col + 0].imshow(z, origin='lower',
-                                                    extent=[y[0] - 0.5, y[-1] + 0.5, x[0] - 0.5, x[-1] + 0.5])
-                    cm2 = ax[row, 3 * col + 1].imshow(im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1], origin='lower',
-                                                      vmin=-d_max, vmax=d_max,
-                                                      extent=[y[0] - 0.5, y[-1] + 0.5, x[0] - 0.5, x[-1] + 0.5])
-                    _ = ax[row, 3 * col + 2].imshow(im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1] - flux[i] * z,
-                                                    origin='lower', vmin=-d_max,
-                                                    vmax=d_max,
-                                                    extent=[y[0] - 0.5, y[-1] + 0.5, x[0] - 0.5, x[-1] + 0.5])
-
-                    fig.colorbar(cm2, ax=ax[row, 3 * col:3 * col + 3], shrink=0.9, location="right")
-
-                    ax[row, 3 * col + 1].axes.xaxis.set_ticks([])
-                    ax[row, 3 * col + 1].axes.yaxis.set_ticks([])
-                    ax[row, 3 * col + 2].axes.xaxis.set_ticks([])
-                    ax[row, 3 * col + 2].axes.yaxis.set_ticks([])
-
-                    ax[row, 3 * col + 1].set_title(f"t = {15 * i}")
-                    ax[row, 3 * col + 0].set_title(f"image {im.f_name.split('.')[-2][-4:]}")
-
-                    if counter == columns_per_page * rows_per_page - 1:
-                        plt.savefig(f"{root_out}_{m:04d}_{page:04d}.png")
-
-                if make_stamps:
-                    utils.write_as_fits(f"{root_out}_{m:04d}_{i:04d}_stamp_diff.fits",
-                                        im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1])
-                    utils.write_as_fits(f"{root_out}_{m:04d}_{i:04d}_stamp_pdiff.fits",
-                                        im.data[x[0]:x[-1] + 1, y[0]:y[-1] + 1] - flux[i] * z)
-                    try:
-                        utils.write_as_fits(f"{root_out}_{m:04d}_{i:04d}_stamp_im.fits",
-                                            direct_im[x[0]:x[-1] + 1, y[0]:y[-1] + 1])
-                    except:
-                        raise
-
-            t = np.arange(len(images)) * 15
-
-            np.savetxt(f"{root_out}_{m:04d}.phot",
-                       np.vstack((t, flux, err_flux, aperture_flux, err_aperture_flux)).T,
-                       fmt='%10.4f   %10.4f   %10.4f   %10.4f   %10.4f')
-
-            fig, ax = plt.subplots(2, 1, figsize=(9, 8))
-
-            ax[0].errorbar(t, flux, err_flux, fmt=".", c='b')
-
-            imax = np.argmax(flux)
-            ind_range = np.arange(np.max([0, imax - 10]), np.min([len(images), imax + 11]))
-
-            if plot_aperture_photometry:
-                ax[0].errorbar(t, aperture_flux, err_aperture_flux, fmt=".", c='c')
-
-            if plot_ulens_model:
-
-                try:
-                    params, cov = fit_ulens(t, flux, err_flux)
-                except RuntimeError:
-                    params = None
-
-                if params is not None:
-                    tt = np.linspace(t[0], t[-1], 1001)
-                    flux_model = ulens_model2(tt, *params)
-                    ax[0].plot(tt, flux_model, 'r')
-                    tt_zoom = np.linspace(t[ind_range][0], t[ind_range][-1], 1001)
-                    flux_model_zoom = ulens_model2(tt_zoom, *params)
-                    ax[1].plot(tt_zoom, flux_model_zoom, 'r')
-
-            ax[0].tick_params(axis='y', which='both', direction='in', right=True)
-            ax[0].tick_params(axis='x', which='both', direction='in', top=True)
-
-            ax[0].set_xlabel('Time (min)')
-            ax[0].set_ylabel('Flux')
-
-            ax[1].errorbar(t[ind_range], flux[ind_range], err_flux[ind_range], fmt=".", c="b")
-
-            if plot_aperture_photometry:
-                ax[1].errorbar(t[ind_range], aperture_flux[ind_range], err_aperture_flux[ind_range], fmt=".", c="c")
-
-            ax[1].tick_params(axis='y', which='both', direction='in', right=True)
-            ax[1].tick_params(axis='x', which='both', direction='in', top=True)
-            ax[1].set_xlabel('Time (min)')
-            ax[1].set_ylabel('Flux')
-
-            fig.tight_layout()
-            plt.savefig(f"{root_out}_{m:04d}_lightcurve.png")
+        fig.tight_layout()
+        plt.savefig(f"{root_out}_{m:04d}_lightcurve.png")
+        plt.close(fig)
 
 
-def process_image_section(config_data: dict, label: str, image_offset: (int, int) = (0, 0), timescales=None) -> None:
+def process_image_section(config_data: dict, psf_file: str, label: str, image_offset: (int, int) = (0, 0),
+                          timescales=None) -> None:
 
     if timescales is None:
         timescales = [2, 4]
 
     file_iteration_number = f"{config_data['difference_image_iterations']:02d}"
 
-    output_dir = f"{config_data['output_dir']}{label}/detected_variables"
-    files = [f"{output_dir}/{f}" for f in os.listdir(output_dir) if
-             f"d_{file_iteration_number}_{config_data['data_root']}" in f and f.endswith(".fits")]
+    # Difference images are in the section's output directory; detections are in its sub-directory.
+    image_dir = f"{config_data['output_dir']}{label}"
+    output_dir = f"{image_dir}/detected_variables"
+    files = [f"{image_dir}/{f}" for f in os.listdir(image_dir) if
+             f.startswith(f"d_{file_iteration_number}_{config_data['data_root']}") and f.endswith(".fits")]
     files.sort()
-
-    direct_files = [f.replace(f"d_{file_iteration_number}", f"a_{file_iteration_number}") for f in files]
 
     images = [photometry.Image(f) for f in files]
 
-    direct_images = []
-    for f_name in direct_files:
-        with fits.open(f_name) as f:
-            direct_images.append(f[0].data.T)
+    # The PSF grid is read in each worker process (it does not need to be pickled, and the
+    # module-level variable of the original script was undefined in spawned workers).
+    psf_grid = photometry.read_psf_grid(psf_file)
 
     for timescale in timescales:
 
-        positions = np.loadtxt(f"{output_dir}/variables_{timescale}.txt")
+        detections = np.atleast_2d(np.loadtxt(f"{output_dir}/variables_{timescale}.txt"))
+        if detections.size == 0:
+            continue
 
-        phot_multiple(images, positions[:, 1:3], psf_grid, image_offset,
+        phot_multiple(images, detections, psf_grid, float(timescale), image_offset,
                       f"{output_dir}/variables_{timescale}_d{file_iteration_number}",
-                      position_convergence_size=4, aperture_radius=3, plot_ulens_model=True, make_image_plots=False,
-                      make_stamps=False, direct_images=direct_images)
+                      position_convergence_size=4, aperture_radius=3, plot_ulens_model=True, make_stamps=False)
 
 
 if __name__ == "__main__":
@@ -320,68 +216,49 @@ if __name__ == "__main__":
 
     print(sys.argv)
 
-    config_data = utils.read_config(f"{os.path.dirname(__file__)}/{sys.argv[1]}")
+    config_data = utils.read_config(f"{os.path.dirname(os.path.abspath(__file__))}/{sys.argv[1]}")
 
-    #
-    #  Check for required config fields
-    #
+    config_data.setdefault("expand_factor", 1.2)
+    config_data.setdefault("image_splits", 1)
+    config_data.setdefault("difference_image_iterations", 5)
 
-    required_fields = ["data_dir", "data_root", "output_dir", "input_xrange", "input_yrange"]
-    for f in required_fields:
-        if f not in config_data.keys():
-            raise ValueError(f"Missing field {f} in configuration file {sys.argv[1]}.")
-
-    if "expand_factor" not in config_data.keys():
-        config_data["expand_factor"] = 1.2
-
-    if "image_splits" not in config_data.keys():
-        config_data["image_splits"] = 1
-
-    if "difference_image_iterations" not in config_data.keys():
-        config_data["difference_image_iterations"] = 5
-
-    file_iteration_number = f"{config_data['difference_image_iterations']:02d}"
-
-    PSF_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '../PSFs'))
-    PSF_file = "wfi_sca01_f146_fovp101_samp10_npsf9.fits"
-
-    psf_grid = photometry.read_psf_grid(f"{PSF_dir}/{PSF_file}")
+    # The PSF grid: "psf_file" in the configuration file, else PSFs/ in this package, else PSFs/ in a
+    # copy of the original repository alongside this one.
+    here = os.path.dirname(os.path.abspath(__file__))
+    PSF_name = "wfi_sca01_f146_fovp101_samp10_npsf9.fits"
+    candidates = [config_data.get("psf_file"), f"{here}/../PSFs/{PSF_name}", f"{here}/../../Dazzle/PSFs/{PSF_name}"]
+    PSF_file = next((os.path.abspath(c) for c in candidates if c and os.path.exists(c)), None)
+    if PSF_file is None:
+        raise FileNotFoundError(f"PSF grid {PSF_name} not found; set \"psf_file\" in {sys.argv[1]}.")
 
     #
     #   Set up image sections
     #
 
-    section_size_x = (config_data["input_xrange"][1] - config_data["input_xrange"][0]) // config_data["image_splits"]
-    section_size_y = (config_data["input_yrange"][1] - config_data["input_yrange"][0]) // config_data["image_splits"]
+    splits = config_data["image_splits"]
+    section_size_x = (config_data["input_xrange"][1] - config_data["input_xrange"][0]) // splits
+    section_size_y = (config_data["input_yrange"][1] - config_data["input_yrange"][0]) // splits
 
-    x_ranges = []
-    y_ranges = []
     labels = []
-    for i in range(config_data["image_splits"]):
-        for j in range(config_data["image_splits"]):
-            x_ranges.append((config_data["input_xrange"][0] + i * section_size_x,
-                             config_data["input_xrange"][0] + (i + 1) * section_size_x))
-            y_ranges.append((config_data["input_yrange"][0] + j * section_size_y,
-                             config_data["input_yrange"][0] + (j + 1) * section_size_y))
+    offsets = []
+    for i in range(splits):
+        for j in range(splits):
             labels.append(f"_{i}_{j}")
+            # Detector coordinates [x, y] of the section's first pixel (dazzle.Image now applies
+            # input_xrange to FITS x and input_yrange to FITS y).
+            offsets.append((config_data["input_xrange"][0] + i * section_size_x,
+                            config_data["input_yrange"][0] + j * section_size_y))
 
     #
     #   Process each image section
     #
 
-    if MAX_PARALLEL_PROCESSES > 1:
+    if MAX_PARALLEL_PROCESSES > 1 and len(labels) > 1:
 
-        offsets = [(x[0], y[0]) for x, y in zip(x_ranges, y_ranges)]
-
-        print('labels', labels)
-        print('offsets', offsets)
-
-        with Pool(np.min([config_data["image_splits"] ** 2, MAX_PARALLEL_PROCESSES])) as pool:
-            pool.starmap(partial(process_image_section, config_data),
-                         zip(labels, offsets))
+        with Pool(min(len(labels), MAX_PARALLEL_PROCESSES)) as pool:
+            pool.starmap(partial(process_image_section, config_data, PSF_file), zip(labels, offsets))
 
     else:
 
-        for x_range, y_range, label in zip(x_ranges, y_ranges, labels):
-            process_image_section(config_data, label, image_offset=(x_range[0], y_range[0]))
-
+        for label, offset in zip(labels, offsets):
+            process_image_section(config_data, PSF_file, label, image_offset=offset)

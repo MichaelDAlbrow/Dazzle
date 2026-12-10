@@ -44,6 +44,8 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
 
     dazzle.plot_offsets(offsets, output_dir=output_dir)
 
+    np.savetxt(f'{output_dir}/offsets.txt', offsets, fmt='%.6f')
+
     output_xrange = (-np.rint(np.min(offsets[:, 0])).astype(int),
                      images[0].data.shape[0] - np.rint(np.max(offsets[:, 0])).astype(int) - 1)
     output_yrange = (-np.rint(np.min(offsets[:, 1])).astype(int),

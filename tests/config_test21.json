@@ -1,0 +1,13 @@
+{
+  "data_dir": "/Users/mda45/Projects/Dazzle/Data/test21",
+  "data_root": "synthpop_test21_t",
+  "output_dir": "/Users/mda45/Projects/Dazzle/Data/test21_results",
+  "input_xrange": [
+    1800,
+    2200
+  ],
+  "input_yrange": [
+    1800,
+    2200
+  ]
+}

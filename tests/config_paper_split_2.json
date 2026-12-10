@@ -1,0 +1,25 @@
+{
+  "data_dir": "/home/users/mda45/RomanISIM/Data/paper",
+  "data_root": "dazzle_paper_t",
+  "output_dir": "/home/users/mda45/RomanISIM/Data/paper_results",
+  "input_xrange": [
+    0,
+    4088
+  ],
+  "input_yrange": [
+    0,
+    4088
+  ],
+  "image_splits": 4,
+  "difference_image_iterations": 5,
+  "n_processes": 4,                     // or 1 for serial
+  "variable_positions_root": "variables",
+  "dither_offsets_file": "/path/to/dither_offsets.txt",
+  "psf_file": "/path/to/your/psf_grid.fits",
+  "var_n_iterations": 10,
+  "var_flux_damping": 0.3,
+  "var_position_damping": 0.3,
+  "var_position_eps": 0.05,
+  "var_output_subdir": "detected_variables",
+  "residuals_prefix": "d_minus_model_",
+}

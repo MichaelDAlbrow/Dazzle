@@ -1,0 +1,13 @@
+{
+  "data_dir": "/Users/mda45/Projects/Dazzle/Data/paper",
+  "data_root": "dazzle_paper_t",
+  "output_dir": "/Users/mda45/Projects/Dazzle/Data/paper_results",
+  "input_xrange": [
+    0,
+    4088
+  ],
+  "input_yrange": [
+    0,
+    4088
+  ]
+}

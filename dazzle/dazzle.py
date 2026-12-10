@@ -23,7 +23,8 @@ from astropy.wcs import WCS
 
 from scipy.ndimage import minimum_filter, binary_dilation
 
-from .utils import write_as_fits
+from .utils import write_as_fits, output_name
+from . import image_io
 
 import matplotlib
 
@@ -52,17 +53,23 @@ IMAGE_DTYPE = np.float32
 class Image:
 
     def __init__(self, f_name: str, x_range: tuple = None, y_range: tuple = None, debug: bool = False,
-                 mask_negative: bool = True) -> None:
+                 mask_negative: bool = True, dq_bad_flags=None) -> None:
         """
+        One input image (FITS simulation or Roman WFI Level-2 ASDF), or a section of it.
+
         Arrays are stored transposed with respect to the FITS/numpy convention, i.e. indexed [x, y].
 
-        x_range and y_range select FITS x (NAXIS1) and FITS y (NAXIS2) respectively. (In the original
-        code the two were applied to the opposite axes, which only mattered for non-square sections
-        and for the detector position passed to the PSF model by the photometry script.)
+        x_range and y_range select detector x (FITS NAXIS1, the second numpy axis) and detector y.
 
         mask_negative reproduces the original behaviour of giving zero weight to negative pixels.
         Note that this truncates the noise distribution wherever the background is within a few
         sigma of zero, and so biases the reference image upwards there.
+
+        dq_bad_flags: for ASDF input, the Roman DQ flags (names or bits) that make a pixel unusable;
+        default image_io.DEFAULT_DQ_BAD_FLAGS.
+
+        self.meta holds the image's metadata: name, file, format, mjd_start / mjd_mid / mjd_end (UTC),
+        exptime, filter, detector, visit and dither identifiers, ... (see image_io).
         """
 
         if f_name is None:
@@ -70,32 +77,20 @@ class Image:
 
         self.f_name = f_name
 
-        with fits.open(f_name) as f:
+        if debug:
+            print(f"Reading {f_name}")
 
-            if debug:
-                print(f"Reading {f_name}")
-            self.header = f[0].header
-            self.wcs = WCS(f[0].header)
+        r = image_io.read_input_image(f_name, x_range, y_range, dq_bad_flags=dq_bad_flags, dtype=IMAGE_DTYPE)
+        x_range, y_range = r["x_range"], r["y_range"]
+        self.wcs = r["wcs"]
+        self.meta = r["meta"]
+        self.format = self.meta["format"]
+        self.detector_shape = r["shape"]  # (ny, nx) of the whole detector
 
-            ny, nx = f[0].data.shape  # numpy axis order of a FITS image is [y, x]
-
-            # Use the provided ranges or default to the full range
-            if x_range is None:
-                x_range = (0, nx)
-            if y_range is None:
-                y_range = (0, ny)
-
-            # Validate the ranges
-            if not (0 <= x_range[0] < x_range[1] <= nx):
-                raise ValueError(f"Invalid x_range: {x_range}")
-            if not (0 <= y_range[0] < y_range[1] <= ny):
-                raise ValueError(f"Invalid y_range: {y_range}")
-
-            section = (slice(y_range[0], y_range[1]), slice(x_range[0], x_range[1]))
-            # C-contiguous, native-byte-order copies indexed [x, y]. (The original kept big-endian,
-            # non-contiguous views of the FITS buffers, which slows every subsequent operation.)
-            self.data = np.ascontiguousarray(f[0].data[section].T, dtype=IMAGE_DTYPE)
-            self.sigma = np.ascontiguousarray(f[1].data[section].T, dtype=IMAGE_DTYPE)
+        # C-contiguous copies indexed [x, y]
+        self.data = np.ascontiguousarray(r["data"].T)
+        self.sigma = np.ascontiguousarray(r["sigma"].T)
+        del r
 
         self.mask = np.ones(self.data.shape, dtype=bool)
         if mask_negative:
@@ -109,6 +104,8 @@ class Image:
         self.inv_var[bad] = 0.0
         self.data[~np.isfinite(self.data)] = 0.0
 
+        self.x_range = x_range
+        self.y_range = y_range
         self.x = np.arange(x_range[0], x_range[1])
         self.y = np.arange(y_range[0], y_range[1])
 
@@ -124,19 +121,37 @@ class Image:
         self.dy_int = None
         self.dx_int = None
 
-    def compute_offset(self, ref_im: 'Image', debug: bool = False) -> np.ndarray:
-        """Compute the integer and subpixel offsets from the reference image using the WCS."""
+    @property
+    def mjd(self) -> float:
+        """Mid-exposure time (MJD, UTC); NaN if unknown."""
+        return self.meta.get("mjd_mid", np.nan)
 
-        x1_ref, y1_ref = 1, 1
-        c = self.wcs.pixel_to_world(x1_ref, y1_ref)
-        x2_ref, y2_ref = ref_im.wcs.world_to_pixel(c)
-        dx = float(x1_ref - x2_ref)
-        dy = float(y1_ref - y2_ref)
+    def compute_offset(self, ref_im: 'Image', at: tuple = None, debug: bool = False) -> np.ndarray:
+        """
+        Compute the integer and subpixel offsets from the reference image using the WCS:
+        a source at pixel p of the reference image is at p + (dx, dy) in this image.
+
+        The offset is evaluated at detector pixel `at` (0-based x, y), by default the centre of this
+        image's section. With real optics the offset between two dithered images varies slightly across
+        the detector, so evaluating it where the section is gives the best single translation for it.
+        (The original evaluated it at pixel (1, 1), which is equivalent for translation-only WCSs.)
+        """
+
+        if at is None:
+            at = (0.5 * (self.x_range[0] + self.x_range[1] - 1), 0.5 * (self.y_range[0] + self.y_range[1] - 1))
+        x1, y1 = float(at[0]), float(at[1])
+        ra, dec = image_io.pixel_to_sky(self.wcs, x1, y1)
+        x2, y2 = image_io.sky_to_pixel(ref_im.wcs, ra, dec)
+        if not (np.isfinite(x2) and np.isfinite(y2)):
+            raise ValueError(f"Could not map pixel ({x1}, {y1}) of {self.f_name} onto {ref_im.f_name} with the WCS.")
+        dx = x1 - x2
+        dy = y1 - y2
 
         self.dx_int = int(np.rint(dx))
         self.dy_int = int(np.rint(dy))
         self.dx_subpix = (dx - self.dx_int)
         self.dy_subpix = (dy - self.dy_int)
+        self.wcs_offset = (dx, dy)
 
         if debug:
             print(self.f_name, dx, dy)
@@ -567,13 +582,14 @@ def make_difference_images(images: list[Image], theta: np.ndarray, xrange: tuple
         r[np.isnan(r)] = 0.0
         im.difference = r
 
-        base = os.path.basename(im.f_name)
+        base = output_name(im.f_name)  # always .fits
 
         if write_difference_images or write_debug_images:
             write_as_fits(f"{output_dir}/d_{iteration:02d}_{base}", im.difference,
                           supplementary_data={"INV_VAR": im.inv_var},
                           supplementary_header={"DX_INT": im.dx_int, "DY_INT": im.dy_int,
-                                                "DX_SUB": im.dx_subpix, "DY_SUB": im.dy_subpix},
+                                                "DX_SUB": im.dx_subpix, "DY_SUB": im.dy_subpix,
+                                                **image_io.header_cards(getattr(im, "meta", {}))},
                           dtype=OUTPUT_DTYPE)
             write_as_fits(f"{output_dir}/vm_{iteration:02d}_{base}", im.vmask, dtype=np.uint8)
             with np.errstate(divide="ignore", invalid="ignore"):

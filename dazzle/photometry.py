@@ -69,6 +69,11 @@ class Image:
                 self.data = np.ascontiguousarray(f[0].data.T, dtype=f[0].data.dtype.newbyteorder("="))
                 self.inv_var = np.ascontiguousarray(f[1].data.T, dtype=f[1].data.dtype.newbyteorder("="))
 
+                # Exposure mid-time (MJD, UTC) and source image, written by make_difference_images
+                # from the input image's metadata (NaN / "" for older files and FITS inputs without times)
+                self.mjd = float(f[0].header.get('MJD-MID', np.nan))
+                self.source_file = f[0].header.get('SRCFILE', '')
+
                 self.dx_sub = f[0].header['DX_SUB']
                 self.dy_sub = f[0].header['DY_SUB']
                 self.dx_int = f[0].header['DX_INT']

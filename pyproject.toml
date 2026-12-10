@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dazzle"
+version = "2.1.0"
+description = "Over-sampled image construction, difference imaging, transient detection and PSF photometry for the Nancy Grace Roman Space Telescope"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Michael Albrow"}]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "astropy",
+    "matplotlib",
+    "photutils",
+]
+
+[project.optional-dependencies]
+# Reading Roman WFI Level-2 ASDF images
+roman = ["roman_datamodels", "gwcs"]
+
+[project.urls]
+Homepage = "https://github.com/MichaelDAlbrow/Dazzle"
+
+[tool.setuptools]
+packages = ["dazzle"]

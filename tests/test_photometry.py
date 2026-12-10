@@ -27,7 +27,7 @@ USE_FIT_STAR = True
 # Run benchmarks/check_psf_orientation.py on your difference images to find out which is right.
 photometry.SWAP_PSF_AXES = True
 
-CADENCE = 15.0  # minutes
+CADENCE = 15.0  # minutes; only used if the difference images carry no exposure times
 
 # Light curves with fewer valid (finite) flux measurements than this are not saved, plotted or fitted.
 MIN_VALID_EPOCHS = 10
@@ -92,7 +92,14 @@ def phot_multiple(images: list[photometry.Image], detections: np.ndarray, psf_gr
     dx_max = max(im.dx_int for im in images)
     dy_max = max(im.dy_int for im in images)
     shape = images[0].data.shape
-    t = np.arange(len(images)) * CADENCE
+    # Time in minutes from the first image: from the exposure mid-times in the difference-image headers
+    # (MJD-MID), or, if any image has none (e.g. FITS simulations), image index x CADENCE as before.
+    mjd = np.array([getattr(im, "mjd", np.nan) for im in images], dtype=float)
+    if np.all(np.isfinite(mjd)):
+        t = (mjd - mjd[0]) * 1440.0
+    else:
+        t = np.arange(len(images)) * CADENCE
+        mjd = np.full(len(images), np.nan)
 
     for m, det in enumerate(np.atleast_2d(detections)):
 
@@ -138,9 +145,10 @@ def phot_multiple(images: list[photometry.Image], detections: np.ndarray, psf_gr
                                     r["data"][i] - np.nan_to_num(flux[i]) * r["psf"][i])
 
         np.savetxt(f"{root_out}_{m:04d}.phot",
-                   np.vstack((t, flux, err_flux, r["aperture_flux"], r["chi2"], r["n_pix"])).T,
-                   fmt='%10.4f   %12.4f   %12.4f   %12.4f   %12.4f   %4d',
-                   header=f"position {pos[0]:.4f} {pos[1]:.4f}\nt  flux  err_flux  aperture_flux  chi2  n_pix")
+                   np.vstack((t, flux, err_flux, r["aperture_flux"], r["chi2"], r["n_pix"], mjd)).T,
+                   fmt='%10.4f   %12.4f   %12.4f   %12.4f   %12.4f   %4d   %14.7f',
+                   header=f"position {pos[0]:.4f} {pos[1]:.4f}\n"
+                          f"t(min)  flux  err_flux  aperture_flux  chi2  n_pix  mjd_mid(UTC)")
 
         fig, ax = plt.subplots(2, 1, figsize=(9, 8))
 
@@ -187,9 +195,8 @@ def process_image_section(config_data: dict, psf_file: str, label: str, image_of
     # Difference images are in the section's output directory; detections are in its sub-directory.
     image_dir = f"{config_data['output_dir']}{label}"
     output_dir = f"{image_dir}/detected_variables"
-    files = [f"{image_dir}/{f}" for f in os.listdir(image_dir) if
-             f.startswith(f"d_{file_iteration_number}_{config_data['data_root']}") and f.endswith(".fits")]
-    files.sort()
+    # in input-image (time) order
+    files = utils.difference_image_files(config_data, image_dir, config_data['difference_image_iterations'])
 
     images = [photometry.Image(f) for f in files]
 

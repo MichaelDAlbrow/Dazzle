@@ -1,5 +1,17 @@
 import sys
 import os
+
+# For parallel processing. Set this to 1 if you don't want parallel processing.
+#MAX_PARALLEL_PROCESSES = 1
+MAX_PARALLEL_PROCESSES = int(os.cpu_count() / 2)
+
+# solve_linear now spends its time inside multi-threaded BLAS. When several image sections are
+# processed in parallel, give each worker process its share of the cores rather than letting every
+# process start one BLAS thread per core. This must be done before numpy is imported.
+_threads = str(max(1, os.cpu_count() // max(1, MAX_PARALLEL_PROCESSES)))
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_var, _threads)
+
 import numpy as np
 from multiprocessing import Pool
 from functools import partial
@@ -14,16 +26,12 @@ from functools import partial
 
 from context import dazzle, utils
 
-# For parallel processing. Set this to 1 if you don't want parallel processing.
-#MAX_PARALLEL_PROCESSES = 1
-MAX_PARALLEL_PROCESSES = int(os.cpu_count() / 2)
-
 
 def reduce_image_section(files: list[str], config_data: dict, input_xrange: tuple[int, int],
                          input_yrange: tuple[int, int], label: str) -> None:
     output_dir = f"{config_data['output_dir']}{label}"
 
-    os.mkdir(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
 
     n_input_images = len(files)
 
@@ -44,14 +52,20 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
 
     dazzle.plot_offsets(offsets, output_dir=output_dir)
 
+    # Used by dazzle/var_photometry.py
     np.savetxt(f'{output_dir}/offsets.txt', offsets, fmt='%.6f')
 
-    output_xrange = (-np.rint(np.min(offsets[:, 0])).astype(int),
-                     images[0].data.shape[0] - np.rint(np.max(offsets[:, 0])).astype(int) - 1)
-    output_yrange = (-np.rint(np.min(offsets[:, 1])).astype(int),
-                     images[0].data.shape[1] - np.rint(np.max(offsets[:, 1])).astype(int) - 1)
-
     expand_factor = config_data["expand_factor"]
+
+    # With extended basis functions (expand_factor > 1) each reference pixel also uses the
+    # neighbouring image pixels, so one more pixel of margin is needed on every side. (The original
+    # had that margin on the upper side only, and read row/column -1 when the image with the most
+    # negative integer offset also had a sub-pixel offset below 0.5 * expand_factor - 1.)
+    margin = 1 if expand_factor > 1.0 else 0
+    output_xrange = (int(-min(im.dx_int for im in images)) + margin,
+                     images[0].data.shape[0] - int(max(im.dx_int for im in images)) - 1)
+    output_yrange = (int(-min(im.dy_int for im in images)) + margin,
+                     images[0].data.shape[1] - int(max(im.dy_int for im in images)) - 1)
 
     theta = None
 
@@ -70,14 +84,13 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
                                         reference_image_range=reference_image_range, save=False,
                                         output_dir=output_dir, expand_factor=expand_factor, theta=theta)
 
-            # Compute and save an oversampled image
-            print(f"Computing oversampled image for {label}")
-            z = dazzle.evaluate_bipolynomial_basis(theta, output_xrange, output_yrange, expand_factor=expand_factor)
-
-            print(f"Writing oversampled image for {label}")
+            # Compute and save an oversampled image (only needed once the iterations have finished)
             write_difference_images = False
             if iteration == int(config_data["difference_image_iterations"]):
-                dazzle.write_as_fits(f"{output_dir}/oversampled_{iteration:02d}.fits", z)
+                print(f"Computing and writing oversampled image for {label}")
+                z = dazzle.evaluate_bipolynomial_basis(theta, output_xrange, output_yrange, expand_factor=expand_factor)
+                utils.write_as_fits(f"{output_dir}/oversampled_{iteration:02d}.fits", z, dtype=np.float32)
+                del z
                 write_difference_images = True
 
             # Difference images

@@ -23,9 +23,8 @@ def save_variables(variables: dict, file_root: str):
 
     for timescale, vars in variables.items():
 
-        if not os.path.exists(f"{file_root}_{timescale}"):
-
-            np.savetxt(f"{file_root}_{timescale}.txt", vars, fmt='%5d')
+        # columns: image index of peak, x, y (in the frame of the detection stack), filtered value
+        np.savetxt(f"{file_root}_{timescale}.txt", vars[:, :4], fmt='%5d %5d %5d %12.4f')
 
 
 def plot_variables(images: list[photometry.Image], variables: dict, plot_dir: str = None, display_image: str = None,
@@ -42,8 +41,10 @@ def plot_variables(images: list[photometry.Image], variables: dict, plot_dir: st
             if vars.shape[0] > 0:
                 pos = np.zeros((vars.shape[0], 2))
                 vars = np.atleast_2d(vars)
-                pos[:, 0] = vars[:, 2]
-                pos[:, 1] = vars[:, 1]
+                # stack frame -> frame of the displayed image; matplotlib wants (column, row) = (y, x) of d_im
+                d_image = next(im for im in images if im.f_name == display_image)
+                pos[:, 0] = vars[:, 2] - max(im.dy_int for im in images) + d_image.dy_int
+                pos[:, 1] = vars[:, 1] - max(im.dx_int for im in images) + d_image.dx_int
                 detect.display_detected_stars(d_im, positions=pos, file=f"{plot_dir}/variables_{timescale}.png")
 
         if make_image_plots:
@@ -98,13 +99,14 @@ def process_image_section(config_data: dict, label: str) -> None:
 
     else:
 
-        os.mkdir(output_dir)
-        variables = detect.detect_variables_from_difference_image_stack(images, threshold=4)
+        os.makedirs(output_dir, exist_ok=True)
+        # dtype=np.float32 halves the memory needed; see also detect.detect_variables_matched_filter
+        variables = detect.detect_variables_from_difference_image_stack(images, threshold=4, dtype=np.float32)
         save_variables(variables, f"{output_dir}/variables")
 
     print(label, variables)
 
-    plot_variables(images, variables, plot_dir=output_dir, display_image=images[144].f_name)
+    plot_variables(images, variables, plot_dir=output_dir, display_image=images[min(144, len(images) - 1)].f_name)
 
 
 if __name__ == "__main__":

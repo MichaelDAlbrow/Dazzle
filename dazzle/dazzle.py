@@ -2,8 +2,18 @@
 #  Dazzle
 #
 #   Construct an oversampled representation of an image from dithered undersampled images
-#   using forward modelling. ....
+#   using forward modelling.
 #
+#   This is an optimised refactoring of the original module. The public function names and
+#   signatures are unchanged, so the scripts in tests/ run as before. See review/review.tex
+#   for a description of what changed and why. In short:
+#
+#     * solve_linear        : per-pixel Python loop  ->  chunked, batched BLAS/LAPACK
+#                             (one GEMM builds every pixel's normal matrix), no (nx, ny, 6n) arrays.
+#     * evaluate_bipolynomial_basis, make_difference_images : loops/einsum -> tensordot / GEMM.
+#     * design/data/inverse-variance stacking logic defined once (_stack_rows).
+#     * bug fixes: grad_legendre order 5, chain-rule factor 1/f in dR/dx, refine_offsets not
+#       forcing a rebuild, refine_offsets ignoring the outlier mask, x_range/y_range swap in Image.
 #
 
 import os
@@ -11,8 +21,7 @@ import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
 
-from scipy.ndimage import minimum_filter
-from scipy.signal import convolve2d
+from scipy.ndimage import minimum_filter, binary_dilation
 
 from .utils import write_as_fits
 
@@ -25,10 +34,36 @@ __author__ = "Michael Albrow"
 
 POLY_ORDER = 5  # i.e. 5 coefficients
 
+# Number of reference-grid pixels whose normal equations are assembled and solved in one batch.
+# Peak extra memory is about CHUNK_PIXELS * (n_rows + 2 * POLY_ORDER**4) * 8 bytes, i.e. ~30 MB
+# for the default with 192 images.
+CHUNK_PIXELS = 2048
+
+# Data type used for image products written to disk. The input Roman L2 images are float32, so
+# nothing is lost; set to np.float64 to reproduce the file format of the original code.
+OUTPUT_DTYPE = np.float32
+
+# In-memory type of the image arrays (data, sigma, inverse variance, model, difference).
+# float32 is what the original code used implicitly (it kept the FITS arrays as they were read);
+# all linear algebra is done in float64 regardless.
+IMAGE_DTYPE = np.float32
+
 
 class Image:
 
-    def __init__(self, f_name: str, x_range: tuple = None, y_range: tuple = None, debug: bool = False) -> None:
+    def __init__(self, f_name: str, x_range: tuple = None, y_range: tuple = None, debug: bool = False,
+                 mask_negative: bool = True) -> None:
+        """
+        Arrays are stored transposed with respect to the FITS/numpy convention, i.e. indexed [x, y].
+
+        x_range and y_range select FITS x (NAXIS1) and FITS y (NAXIS2) respectively. (In the original
+        code the two were applied to the opposite axes, which only mattered for non-square sections
+        and for the detector position passed to the PSF model by the photometry script.)
+
+        mask_negative reproduces the original behaviour of giving zero weight to negative pixels.
+        Note that this truncates the noise distribution wherever the background is within a few
+        sigma of zero, and so biases the reference image upwards there.
+        """
 
         if f_name is None:
             raise ValueError("File name must be provided")
@@ -39,11 +74,10 @@ class Image:
 
             if debug:
                 print(f"Reading {f_name}")
-            self.f_name = f_name
             self.header = f[0].header
             self.wcs = WCS(f[0].header)
 
-            ny, nx = f[0].data.shape  # Assuming 2D image data
+            ny, nx = f[0].data.shape  # numpy axis order of a FITS image is [y, x]
 
             # Use the provided ranges or default to the full range
             if x_range is None:
@@ -57,14 +91,23 @@ class Image:
             if not (0 <= y_range[0] < y_range[1] <= ny):
                 raise ValueError(f"Invalid y_range: {y_range}")
 
-            self.data = f[0].data[x_range[0]:x_range[1], y_range[0]:y_range[1]].T
-            self.sigma = f[1].data[x_range[0]:x_range[1], y_range[0]:y_range[1]].T
-            self.mask = np.ones_like(self.data, dtype=bool)
-            self.mask[self.data < 0] = 0
-            self.vmask = np.ones_like(self.data, dtype=bool)
+            section = (slice(y_range[0], y_range[1]), slice(x_range[0], x_range[1]))
+            # C-contiguous, native-byte-order copies indexed [x, y]. (The original kept big-endian,
+            # non-contiguous views of the FITS buffers, which slows every subsequent operation.)
+            self.data = np.ascontiguousarray(f[0].data[section].T, dtype=IMAGE_DTYPE)
+            self.sigma = np.ascontiguousarray(f[1].data[section].T, dtype=IMAGE_DTYPE)
 
-            self.inv_var = self.mask / self.sigma ** 2
-            self.inv_var[np.isnan(self.inv_var)] = 0.0
+        self.mask = np.ones(self.data.shape, dtype=bool)
+        if mask_negative:
+            self.mask[self.data < 0] = 0
+        self.vmask = np.ones(self.data.shape, dtype=bool)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self.inv_var = (self.mask / self.sigma ** 2).astype(IMAGE_DTYPE)
+        # NaN or infinite sigma (saturated / bad pixels), zero sigma, and non-finite data get zero weight
+        bad = ~np.isfinite(self.inv_var) | ~np.isfinite(self.data)
+        self.inv_var[bad] = 0.0
+        self.data[~np.isfinite(self.data)] = 0.0
 
         self.x = np.arange(x_range[0], x_range[1])
         self.y = np.arange(y_range[0], y_range[1])
@@ -86,12 +129,12 @@ class Image:
 
         x1_ref, y1_ref = 1, 1
         c = self.wcs.pixel_to_world(x1_ref, y1_ref)
-        x2_ref, y2_ref = ref_im.wcs.world_to_pixel(c)  # Do we want world_to_array_index() here instead?
-        dx = x1_ref - x2_ref
-        dy = y1_ref - y2_ref
+        x2_ref, y2_ref = ref_im.wcs.world_to_pixel(c)
+        dx = float(x1_ref - x2_ref)
+        dy = float(y1_ref - y2_ref)
 
-        self.dx_int = np.rint(dx).astype(int)
-        self.dy_int = np.rint(dy).astype(int)
+        self.dx_int = int(np.rint(dx))
+        self.dy_int = int(np.rint(dy))
         self.dx_subpix = (dx - self.dx_int)
         self.dy_subpix = (dy - self.dy_int)
 
@@ -142,9 +185,9 @@ def grad_legendre(x: float | np.ndarray, order: int) -> float | np.ndarray:
 
     match order:
         case 0:
-            return 0.0
+            return x * 0.0
         case 1:
-            return 2.0
+            return x * 0.0 + 2.0
         case 2:
             return 12.0 * x - 6.0
         case 3:
@@ -152,7 +195,8 @@ def grad_legendre(x: float | np.ndarray, order: int) -> float | np.ndarray:
         case 4:
             return 280.0 * x ** 3 - 420.0 * x ** 2 + 180.0 * x - 20.0
         case 5:
-            return 1260.0 * x ** 4 - 2520.0 * x ** 3 + 1680.0 * x ** 2 - 4200 * x + 30.0
+            # The original had -4200 * x here (unused while POLY_ORDER <= 5).
+            return 1260.0 * x ** 4 - 2520.0 * x ** 3 + 1680.0 * x ** 2 - 420.0 * x + 30.0
 
     raise ValueError("Order must be an integer between 0 and 5.")
 
@@ -193,78 +237,101 @@ def grad_omoms(x: float | np.ndarray, order: int) -> float | np.ndarray:
     raise ValueError("Order must be an integer between 0 and 3.")
 
 
+def _basis_matrix(x: float | np.ndarray, grad: bool = False) -> np.ndarray:
+    """Basis functions (or their derivatives) of orders 0..POLY_ORDER-1 at x. Shape (len(x), POLY_ORDER)."""
+
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    fn = grad_basis_function if grad else basis_function
+    return np.stack([fn(x, order) * np.ones_like(x) for order in range(POLY_ORDER)], axis=-1)
+
+
+def _stack_rows(images: list[Image], expand_factor: float = 1.0, include_diagonal: bool = False) -> tuple:
+    """
+    Enumerate the measurements ("rows") that constrain a single reference-grid pixel.
+
+    Every image contributes the pixel that the reference pixel maps onto. If the basis functions are
+    extended beyond the pixel boundary (expand_factor > 1), an image also contributes a neighbouring
+    pixel whenever that neighbour's sample point falls inside the extended domain.
+
+    This is the single definition of the logic that the original code repeated in design_matrix,
+    data_matrix and inverse_variance_matrix. The row order is the same as in the original.
+
+    Returns (k, sx, sy, ux, uy):
+        k       index into images
+        sx, sy  integer pixel shift (0 or +/-1) of the contributing image pixel
+        ux, uy  sub-pixel coordinate of that sample relative to the reference pixel centre
+    """
+
+    lo = 0.5 * expand_factor - 1.0
+    hi = -lo
+
+    k_idx, sx, sy, ux, uy = [], [], [], [], []
+
+    def add(k, i, j, u, v):
+        k_idx.append(k)
+        sx.append(i)
+        sy.append(j)
+        ux.append(u)
+        uy.append(v)
+
+    for k, im in enumerate(images):
+        dx, dy = im.dx_subpix, im.dy_subpix
+        add(k, 0, 0, dx, dy)
+        if dx < lo:
+            add(k, -1, 0, dx + 1.0, dy)
+        if dx > hi:
+            add(k, 1, 0, dx - 1.0, dy)
+        if dy < lo:
+            add(k, 0, -1, dx, dy + 1.0)
+        if dy > hi:
+            add(k, 0, 1, dx, dy - 1.0)
+        if include_diagonal:
+            # Samples in the corners of the extended domain (omitted by the original algorithm).
+            for i, cx in ((-1, dx < lo), (1, dx > hi)):
+                for j, cy in ((-1, dy < lo), (1, dy > hi)):
+                    if cx and cy:
+                        add(k, i, j, dx - i, dy - j)
+
+    return (np.array(k_idx, dtype=int), np.array(sx, dtype=int), np.array(sy, dtype=int),
+            np.array(ux, dtype=float), np.array(uy, dtype=float))
+
+
+def _design_from_coords(ux: np.ndarray, uy: np.ndarray, expand_factor: float) -> np.ndarray:
+    xp = _basis_matrix(ux / expand_factor)
+    yp = _basis_matrix(uy / expand_factor)
+    return (xp[:, :, None] * yp[:, None, :]).reshape(len(ux), POLY_ORDER ** 2)
+
+
 def data_matrix(images: list[Image], xrange: (int, int), yrange: (int, int), expand_factor: float = 1.0) -> np.ndarray:
-    """Compute the vector of all image data values for pixels i, j."""
+    """Compute the vector of all image data values for pixels i, j.
+    Retained for compatibility; solve_linear no longer builds this (large) array."""
 
-    n = len(images)
-    m = n * 6
-
+    k_idx, sx, sy, _, _ = _stack_rows(images, expand_factor)
     nx = xrange[1] - xrange[0]
     ny = yrange[1] - yrange[0]
-
-    z = np.zeros((nx, ny, m))
-
-    counter = 0
-    for im in images:
-        i0 = im.dx_int + xrange[0]
-        j0 = im.dy_int + yrange[0]
-        z[:, :, counter] = im.data[i0:i0 + nx, j0:j0 + ny]
-        counter += 1
-        if im.dx_subpix < 0.5 * expand_factor - 1.0:
-            z[:, :, counter] = im.data[i0 - 1:i0 + nx - 1, j0:j0 + ny]
-            counter += 1
-        if im.dx_subpix > -0.5 * expand_factor + 1.0:
-            z[:, :, counter] = im.data[i0 + 1:i0 + nx + 1, j0:j0 + ny]
-            counter += 1
-        if im.dy_subpix < 0.5 * expand_factor - 1.0:
-            z[:, :, counter] = im.data[i0:i0 + nx, j0 - 1:j0 + ny - 1]
-            counter += 1
-        if im.dy_subpix > -0.5 * expand_factor + 1.0:
-            z[:, :, counter] = im.data[i0:i0 + nx, j0 + 1:j0 + ny + 1]
-            counter += 1
-
-    z = z[:, :, :counter]
-
+    z = np.empty((nx, ny, len(k_idx)))
+    for r, (k, i, j) in enumerate(zip(k_idx, sx, sy)):
+        im = images[k]
+        i0 = im.dx_int + xrange[0] + i
+        j0 = im.dy_int + yrange[0] + j
+        z[:, :, r] = im.data[i0:i0 + nx, j0:j0 + ny]
     return z
 
 
 def inverse_variance_matrix(images: list[Image], xrange: (int, int), yrange: (int, int),
                             expand_factor: float = 1.0) -> np.ndarray:
-    """Compute the inverse variance vector for all image pixels."""
+    """Compute the inverse variance vector for all image pixels.
+    Retained for compatibility; solve_linear no longer builds this (large) array."""
 
-    m = len(images) * 6
-
+    k_idx, sx, sy, _, _ = _stack_rows(images, expand_factor)
     nx = xrange[1] - xrange[0]
     ny = yrange[1] - yrange[0]
-
-    c = np.zeros((nx, ny, m))
-
-    counter = 0
-    for im in images:
-        i0 = im.dx_int + xrange[0]
-        j0 = im.dy_int + yrange[0]
-        c[:, :, counter] = (im.inv_var[i0:i0 + nx, j0:j0 + ny] *
-                            im.vmask[i0:i0 + nx, j0:j0 + ny])
-        counter += 1
-        if im.dx_subpix < 0.5 * expand_factor - 1.0:
-            c[:, :, counter] = (im.inv_var[i0 - 1:i0 + nx - 1, j0:j0 + ny] *
-                                im.vmask[i0 - 1:i0 + nx - 1, j0:j0 + ny])
-            counter += 1
-        if im.dx_subpix > -0.5 * expand_factor + 1.0:
-            c[:, :, counter] = (im.inv_var[i0 + 1:i0 + nx + 1, j0:j0 + ny] *
-                                im.vmask[i0 + 1:i0 + nx + 1, j0:j0 + ny])
-            counter += 1
-        if im.dy_subpix < 0.5 * expand_factor - 1.0:
-            c[:, :, counter] = (im.inv_var[i0:i0 + nx, j0 - 1:j0 + ny - 1] *
-                                im.vmask[i0:i0 + nx, j0 - 1:j0 + ny - 1])
-            counter += 1
-        if im.dy_subpix > -0.5 * expand_factor + 1.0:
-            c[:, :, counter] = (im.inv_var[i0:i0 + nx, j0 + 1:j0 + ny + 1] *
-                                im.vmask[i0:i0 + nx, j0 + 1:j0 + ny + 1])
-            counter += 1
-
-    c = c[:, :, :counter]
-
+    c = np.empty((nx, ny, len(k_idx)))
+    for r, (k, i, j) in enumerate(zip(k_idx, sx, sy)):
+        im = images[k]
+        i0 = im.dx_int + xrange[0] + i
+        j0 = im.dy_int + yrange[0] + j
+        c[:, :, r] = im.inv_var[i0:i0 + nx, j0:j0 + ny] * im.vmask[i0:i0 + nx, j0:j0 + ny]
     return c
 
 
@@ -272,109 +339,158 @@ def design_matrix(images: list[Image], expand_factor: float = 1.0) -> np.ndarray
     """Compute the design matrix for bi-poly basis functions, given a list of images with
     pixel offsets from a reference."""
 
-    dx = []
-    dy = []
-    for k, im in enumerate(images):
-        dx.append(im.dx_subpix / expand_factor)
-        dy.append(im.dy_subpix / expand_factor)
-        if im.dx_subpix < 0.5 * expand_factor - 1.0:
-            dx.append((im.dx_subpix + 1.0) / expand_factor)
-            dy.append(im.dy_subpix / expand_factor)
-        if im.dx_subpix > -0.5 * expand_factor + 1.0:
-            dx.append((im.dx_subpix - 1.0) / expand_factor)
-            dy.append(im.dy_subpix / expand_factor)
-        if im.dy_subpix < 0.5 * expand_factor - 1.0:
-            dx.append(im.dx_subpix / expand_factor)
-            dy.append((im.dy_subpix + 1.0) / expand_factor)
-        if im.dy_subpix > -0.5 * expand_factor + 1.0:
-            dx.append(im.dx_subpix / expand_factor)
-            dy.append((im.dy_subpix - 1.0) / expand_factor)
+    _, _, _, ux, uy = _stack_rows(images, expand_factor)
+    return _design_from_coords(ux, uy, expand_factor)
 
-    dx = np.array(dx)
-    dy = np.array(dy)
-    m = len(dx)
 
-    xp = np.zeros((m, POLY_ORDER))
-    yp = np.zeros((m, POLY_ORDER))
+def _check_ranges(images: list[Image], xrange: tuple, yrange: tuple, k_idx, sx, sy) -> None:
+    """Make sure every pixel that will be read lies inside its image (the original silently
+    wrapped to the far edge, or failed with a broadcasting error, when it did not)."""
 
-    for order in range(POLY_ORDER):
-        xp[:, order] = basis_function(dx, order)
-        yp[:, order] = basis_function(dy, order)
-
-    A = np.zeros((m, POLY_ORDER ** 2))
-
-    for k in range(m):
-        for ord_x in range(POLY_ORDER):
-            for ord_y in range(POLY_ORDER):
-                A[k, POLY_ORDER * ord_x + ord_y] = xp[k, ord_x] * yp[k, ord_y]
-
-    return A
+    for k, i, j in zip(k_idx, sx, sy):
+        im = images[k]
+        if (im.dx_int + xrange[0] + i < 0 or im.dx_int + xrange[1] + i > im.data.shape[0] or
+                im.dy_int + yrange[0] + j < 0 or im.dy_int + yrange[1] + j > im.data.shape[1]):
+            raise ValueError(
+                f"Output range x={tuple(xrange)}, y={tuple(yrange)} reaches outside image {im.f_name} "
+                f"(integer offset {im.dx_int}, {im.dy_int}, neighbour shift {i}, {j}). "
+                "Shrink the output range by one pixel on that side.")
 
 
 def solve_linear(images: list[Image], xrange: tuple, yrange: tuple, reference_image_range: tuple = None,
                  expand_factor: float = 1.0, save: bool = True, output_dir: str = "tests",
-                 output_file: str = "coefficients.fits", theta: np.ndarray = None) -> np.ndarray:
-    """For each pixel, set up and solve the system of linear equations to compute the basis coefficients."""
+                 output_file: str = "coefficients.fits", theta: np.ndarray = None,
+                 include_diagonal: bool = False, chunk_pixels: int = None, min_rows: int = None) -> np.ndarray:
+    """
+    For each pixel, set up and solve the system of linear equations to compute the basis coefficients.
+
+    The normal equations for pixel p are  (X^T W_p X) theta_p = X^T W_p z_p  with X common to all pixels.
+    Because X is common,
+        vec(X^T W_p X) = W[p, :] @ Q,      Q[r, :] = unique entries of outer(X[r], X[r]),
+    so the normal matrices of a whole batch of pixels are a single matrix product, and the batch is
+    then solved with one LAPACK call. Results agree with the per-pixel loop to rounding error.
+
+    If theta is given, only pixels whose outlier mask changed (or whose neighbours' did) since the
+    last call are re-solved, and theta is updated in place.
+
+    min_rows : a pixel is only solved if at least this many measurements have non-zero weight
+        (default POLY_ORDER**2, the number of coefficients, as in the original). Pixels with few
+        valid measurements, i.e. those beside saturated stars, have normal matrices with condition
+        numbers of 1e10 or more and coefficients that are essentially noise; a value of 2 to 3 times
+        POLY_ORDER**2 leaves those pixels at zero (or at their previous value) instead.
+
+    include_diagonal : also use the diagonal-neighbour samples that fall inside the extended
+        basis-function domain (see _stack_rows).
+    """
 
     if reference_image_range is not None:
-        start = reference_image_range[0]
-        end = reference_image_range[1]
+        ref_images = images[reference_image_range[0]:reference_image_range[1]]
     else:
-        start = 0
-        end = len(images)
-
-    X = design_matrix(images[start:end], expand_factor=expand_factor)
-    y = data_matrix(images[start:end], xrange, yrange, expand_factor=expand_factor)
-    C_inv = inverse_variance_matrix(images[start:end], xrange, yrange, expand_factor=expand_factor)
+        ref_images = images
 
     nx = xrange[1] - xrange[0]
     ny = yrange[1] - yrange[0]
+    P2 = POLY_ORDER ** 2
 
-    # We use compute_mask to only re-solve for pixels that have changed their vmask and their neighbours
+    k_idx, sx, sy, ux, uy = _stack_rows(ref_images, expand_factor, include_diagonal)
+    _check_ranges(ref_images, xrange, yrange, k_idx, sx, sy)
+    X = _design_from_coords(ux, uy, expand_factor)
+    n_rows = X.shape[0]
 
-    if theta is not None:
+    # Unique (upper-triangle) products of the design-matrix columns, and the map back to a full matrix
+    iu, ju = np.triu_indices(P2)
+    Q = np.ascontiguousarray(X[:, iu] * X[:, ju])
+    full_map = np.empty((P2, P2), dtype=int)
+    full_map[iu, ju] = np.arange(len(iu))
+    full_map[ju, iu] = np.arange(len(iu))
+    full_map = full_map.ravel()
 
+    #
+    # Which pixels need to be (re)computed?
+    #
+    if theta is None or any(im.vmask_delta is None for im in ref_images):
+        compute_mask = np.ones((nx, ny), dtype=bool)
+        if theta is None:
+            theta = np.zeros((nx, ny, POLY_ORDER, POLY_ORDER))
+    else:
+        # A reference pixel depends on the image pixel it maps onto and (for expand_factor > 1)
+        # on that pixel's four neighbours.
         compute_mask = np.zeros((nx, ny), dtype=bool)
-        result = theta
-        m = np.ones((3, 3)) / 5
-        m[0, 0] = 0
-        m[0, 2] = 0
-        m[2, 0] = 0
-        m[2, 2] = 0
-
-        for im in images:
-
+        for im in ref_images:
+            if not im.vmask_delta.any():
+                continue
+            changed = binary_dilation(im.vmask_delta) if expand_factor > 1.0 else im.vmask_delta
             i0 = im.dx_int + xrange[0]
             j0 = im.dy_int + yrange[0]
+            compute_mask |= changed[i0:i0 + nx, j0:j0 + ny]
 
-            if im.vmask_delta is None:
+    result = theta
+    result_flat = result.reshape(nx * ny, P2)  # view
 
-                compute_mask = np.ones_like(im.data, dtype=bool)
+    pix = np.flatnonzero(compute_mask)
 
-            else:
+    if len(pix) > 0:
 
-                compute_mask_im = convolve2d(im.vmask_delta[i0:i0 + nx, j0:j0 + ny], m, mode="same", boundary="fill",
-                                             fillvalue=1)
-                compute_mask[compute_mask_im > 0.01] = 1
+        # Per-image weights (inverse variance times outlier mask) and data, as flat views.
+        # All images must have the same shape for the flat-index arithmetic below.
+        shape = ref_images[0].data.shape
+        if any(im.data.shape != shape for im in ref_images):
+            raise ValueError("All images must have the same shape.")
+        w_flat = [np.ravel(im.inv_var * im.vmask) for im in ref_images]
+        d_flat = [np.ravel(im.data) for im in ref_images]
 
-    else:
+        # Flat-index offset of each row's source pixel relative to the reference pixel
+        row_offset = np.array([(ref_images[k].dx_int + xrange[0] + i) * shape[1] +
+                               (ref_images[k].dy_int + yrange[0] + j) for k, i, j in zip(k_idx, sx, sy)])
 
-        compute_mask = np.ones((nx, ny), dtype=bool)
-        result = np.zeros((nx, ny, POLY_ORDER, POLY_ORDER))
+        if chunk_pixels is None:
+            chunk_pixels = CHUNK_PIXELS
 
-    for i in range(nx):
-        for j in range(ny):
+        W = np.empty((n_rows, chunk_pixels))
+        WZ = np.empty((n_rows, chunk_pixels))
+        cast = dict(mode="clip") if w_flat[0].dtype == W.dtype else None
 
-            if compute_mask[i, j]:
+        for start in range(0, len(pix), chunk_pixels):
 
-                A = np.dot(X.T * C_inv[i, j, :], X)
+            p = pix[start:start + chunk_pixels]
+            n = len(p)
+            base = (p // ny) * shape[1] + (p % ny)
 
-                try:
-                    B = np.linalg.solve(A, np.identity(A.shape[0]))
-                except np.linalg.LinAlgError:
+            Wc = W[:, :n]
+            WZc = WZ[:, :n]
+            for r in range(n_rows):
+                idx = base + row_offset[r]
+                if cast is not None:
+                    np.take(w_flat[k_idx[r]], idx, out=Wc[r], **cast)
+                    np.take(d_flat[k_idx[r]], idx, out=WZc[r], **cast)
+                else:
+                    Wc[r] = w_flat[k_idx[r]][idx]
+                    WZc[r] = d_flat[k_idx[r]][idx]
+            WZc *= Wc
+
+            # Pixels with fewer contributing measurements than coefficients are left untouched
+            solvable = np.count_nonzero(Wc, axis=0) >= (P2 if min_rows is None else max(P2, min_rows))
+            if not solvable.all():
+                Wc = Wc[:, solvable]
+                WZc = WZc[:, solvable]
+                p = p[solvable]
+                if len(p) == 0:
                     continue
 
-                result[i, j, :] = np.dot(B, np.dot(X.T, y[i, j, :] * C_inv[i, j, :])).reshape(POLY_ORDER, POLY_ORDER)
+            # np.take returns a C-contiguous array (plain fancy indexing does not, which makes the
+            # LAPACK gufunc below more than twice as slow)
+            A = np.take(Wc.T @ Q, full_map, axis=1).reshape(len(p), P2, P2)
+            b = WZc.T @ X
+
+            try:
+                result_flat[p] = np.linalg.solve(A, b[:, :, None])[:, :, 0]
+            except np.linalg.LinAlgError:
+                # At least one singular system in the batch: fall back to solving one at a time.
+                for q in range(len(p)):
+                    try:
+                        result_flat[p[q]] = np.linalg.solve(A[q], b[q])
+                    except np.linalg.LinAlgError:
+                        continue
 
     if save:
         write_as_fits(f"{output_dir}/{output_file}", result)
@@ -388,65 +504,57 @@ def evaluate_bipolynomial_basis(theta, xrange: tuple, yrange: tuple, oversample_
 
     nx = xrange[1] - xrange[0]
     ny = yrange[1] - yrange[0]
-    z = np.zeros((nx * oversample_ratio, ny * oversample_ratio))
 
-    x = np.linspace(0.5, -0.5, oversample_ratio + 1)[:-1] / expand_factor
-    y = np.linspace(0.5, -0.5, oversample_ratio + 1)[:-1] / expand_factor
+    u = np.linspace(0.5, -0.5, oversample_ratio + 1)[:-1] / expand_factor
+    bp = _basis_matrix(u)  # (oversample_ratio, POLY_ORDER)
 
-    yp = np.empty((oversample_ratio, POLY_ORDER))
-    xp = np.empty((oversample_ratio, POLY_ORDER))
+    # z[i, s, j, r] = sum_ml theta[i, j, m, l] bp[s, m] bp[r, l]
+    z = np.tensordot(theta, bp, axes=([3], [1]))  # (nx, ny, m, r)
+    z = np.tensordot(z, bp, axes=([2], [1]))  # (nx, ny, r, s)
+    z = z.transpose(0, 3, 1, 2)
 
-    for order in range(POLY_ORDER):
-        yp[:, order] = basis_function(y, order)
-        xp[:, order] = basis_function(x, order)
-
-    for i in range(nx):
-        for j in range(ny):
-            z[i * oversample_ratio:(i + 1) * oversample_ratio, j * oversample_ratio:(j + 1) * oversample_ratio] = (
-                np.einsum("ml,rl,sm->sr", theta[i, j], xp, yp))
-
-    return z
+    return np.ascontiguousarray(z).reshape(nx * oversample_ratio, ny * oversample_ratio)
 
 
 def make_difference_images(images: list[Image], theta: np.ndarray, xrange: tuple, yrange: tuple,
                            output_dir: str = "Results", iteration: int = 0, expand_factor: float = 1.0,
-                           write_debug_images: bool = False, write_difference_images: bool = True) -> None:
-    """Construct and save difference images."""
+                           write_debug_images: bool = False, write_difference_images: bool = True,
+                           write_direct_images: bool = True) -> None:
+    """
+    Construct and save difference images.
 
-    try:
-        os.mkdir(output_dir)
-    except FileExistsError:
-        pass
+    im.dRdx and im.dRdy are the derivatives of the model with respect to the image's sub-pixel
+    offset (dx_subpix, dy_subpix), in units of flux per pixel. (The original omitted the factor
+    1 / expand_factor from the chain rule, so refine_offsets under-corrected by that factor.)
+    """
 
-    xp = np.empty(POLY_ORDER)
-    yp = np.empty(POLY_ORDER)
+    os.makedirs(output_dir, exist_ok=True)
 
-    xp_grad = np.zeros(POLY_ORDER)
-    yp_grad = np.zeros(POLY_ORDER)
+    nx = xrange[1] - xrange[0]
+    ny = yrange[1] - yrange[0]
+    theta_flat = np.ascontiguousarray(theta).reshape(nx * ny, POLY_ORDER ** 2)
 
     for im in images:
 
-        for order in range(POLY_ORDER):
-            xp[order] = basis_function(im.dx_subpix / expand_factor, order)
-            yp[order] = basis_function(im.dy_subpix / expand_factor, order)
-            xp_grad[order] = grad_basis_function(im.dx_subpix / expand_factor, order)
-            yp_grad[order] = grad_basis_function(im.dy_subpix / expand_factor, order)
+        xp = _basis_matrix(im.dx_subpix / expand_factor)[0]
+        yp = _basis_matrix(im.dy_subpix / expand_factor)[0]
+        xp_grad = _basis_matrix(im.dx_subpix / expand_factor, grad=True)[0] / expand_factor
+        yp_grad = _basis_matrix(im.dy_subpix / expand_factor, grad=True)[0] / expand_factor
 
-        basis = np.zeros((POLY_ORDER, POLY_ORDER))
-        for ord_x in range(POLY_ORDER):
-            for ord_y in range(POLY_ORDER):
-                basis[ord_x, ord_y] = xp[ord_x] * yp[ord_y]
+        # Columns: model, d(model)/dx, d(model)/dy.  One matrix product for all three.
+        B = np.stack([np.outer(xp, yp).ravel(), np.outer(xp_grad, yp).ravel(), np.outer(xp, yp_grad).ravel()], axis=1)
+        M = (theta_flat @ B).reshape(nx, ny, 3)
+
+        section = (slice(xrange[0] + im.dx_int, xrange[1] + im.dx_int),
+                   slice(yrange[0] + im.dy_int, yrange[1] + im.dy_int))
 
         im.model = np.zeros_like(im.data)
         im.dRdx = np.zeros_like(im.data)
         im.dRdy = np.zeros_like(im.data)
 
-        im.model[xrange[0] + im.dx_int:xrange[1] + im.dx_int, yrange[0] + im.dy_int:yrange[1] + im.dy_int] = (
-            np.einsum("ijml,m,l", theta, xp, yp))
-        im.dRdx[xrange[0] + im.dx_int:xrange[1] + im.dx_int, yrange[0] + im.dy_int:yrange[1] + im.dy_int] = (
-            np.einsum("ijml,m,l", theta, xp_grad, yp))
-        im.dRdy[xrange[0] + im.dx_int:xrange[1] + im.dx_int, yrange[0] + im.dy_int:yrange[1] + im.dy_int] = (
-            np.einsum("ijml,m,l", theta, xp, yp_grad))
+        im.model[section] = M[:, :, 0]
+        im.dRdx[section] = M[:, :, 1]
+        im.dRdy[section] = M[:, :, 2]
 
         # Update mask to include edge pixels
         im.mask[:xrange[0] + 2, :] = 0
@@ -459,81 +567,70 @@ def make_difference_images(images: list[Image], theta: np.ndarray, xrange: tuple
         r[np.isnan(r)] = 0.0
         im.difference = r
 
-        # For now, we write out lots of information. This shouldn't be necessary in the future.
+        base = os.path.basename(im.f_name)
 
         if write_difference_images or write_debug_images:
-            prefix = f"d_{iteration:02d}_"
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", im.difference,
+            write_as_fits(f"{output_dir}/d_{iteration:02d}_{base}", im.difference,
                           supplementary_data={"INV_VAR": im.inv_var},
                           supplementary_header={"DX_INT": im.dx_int, "DY_INT": im.dy_int,
-                                                "DX_SUB": im.dx_subpix, "DY_SUB": im.dy_subpix})
-            prefix = f"vm_{iteration:02d}_"
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", im.vmask)
-            prefix = f"e_{iteration:02d}_"
-            r = im.mask * r / im.sigma
-            r[np.isnan(r)] = 0.0
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", r)
+                                                "DX_SUB": im.dx_subpix, "DY_SUB": im.dy_subpix},
+                          dtype=OUTPUT_DTYPE)
+            write_as_fits(f"{output_dir}/vm_{iteration:02d}_{base}", im.vmask, dtype=np.uint8)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r = im.mask * r / im.sigma
+            r[~np.isfinite(r)] = 0.0
+            write_as_fits(f"{output_dir}/e_{iteration:02d}_{base}", r, dtype=OUTPUT_DTYPE)
 
-        if iteration == 0:
-            prefix = f"a_{iteration:02d}_"
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", im.data)
-            prefix = f"m_{iteration:02d}_"
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", im.mask)
+        if iteration == 0 and write_direct_images:
+            write_as_fits(f"{output_dir}/a_{iteration:02d}_{base}", im.data, dtype=OUTPUT_DTYPE)
+            write_as_fits(f"{output_dir}/m_{iteration:02d}_{base}", im.mask, dtype=np.uint8)
 
         if write_debug_images:
-            prefix = f"z_{iteration:02d}_"
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", im.model)
-
-            prefix = f"r_{iteration:02d}_"
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", r)
-
-            prefix = f"m_{iteration:02d}_"
-            write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", im.mask)
-
+            write_as_fits(f"{output_dir}/z_{iteration:02d}_{base}", im.model, dtype=OUTPUT_DTYPE)
+            write_as_fits(f"{output_dir}/r_{iteration:02d}_{base}", r, dtype=OUTPUT_DTYPE)
+            write_as_fits(f"{output_dir}/m_{iteration:02d}_{base}", im.mask, dtype=np.uint8)
 
 
 def mask_difference_image_residuals(images: list[Image], threshold: float = 3.0, iteration: int = 0,
                                     mask_only_positive: bool = True, output_dir: str = "Results") -> int:
     """Create a mask to flag high difference image residuals."""
 
-    #gain = 20.0  # e-/ADU
-    #RON = 0.128  # ADU
-    #RON = np.median(np.abs(images[0].difference))
-    #print(f"RON: {RON}")
-
     new_pixels_masked = 0
 
     for im in images:
 
-        if im.vmask is None:
-            last_vmask = np.ones_like(im.data, dtype=bool)
-        else:
-            last_vmask = im.vmask
+        last_vmask = np.ones(im.data.shape, dtype=bool) if im.vmask is None else im.vmask
 
-        im.vmask = np.ones_like(im.data, dtype=bool)
-
-        #im.noise = np.sqrt(im.model / gain + RON ** 2)
-        #im.noise = np.sqrt(im.model / gain + RON ** 2)
-
-        if mask_only_positive:
-            im.vmask[im.difference > threshold * im.sigma] = 0
-        else:
-            im.vmask[im.difference ** 2 > (threshold * im.sigma) ** 2] = 0
+        # Comparisons with NaN sigma are False, i.e. such pixels stay unmasked here
+        # (they already have zero inverse variance).
+        with np.errstate(invalid="ignore"):
+            if mask_only_positive:
+                im.vmask = ~(im.difference > threshold * im.sigma)
+            else:
+                im.vmask = ~(np.abs(im.difference) > threshold * im.sigma)
 
         im.vmask_delta = np.logical_xor(im.vmask, last_vmask)
 
-        #prefix = f"no_{iteration:02d}_"
-        #write_as_fits(f"{output_dir}/{prefix}{os.path.basename(im.f_name)}", im.noise)
-
-        new_pixels_masked += np.sum(im.vmask_delta)
+        new_pixels_masked += int(np.count_nonzero(im.vmask_delta))
 
     print(f"{new_pixels_masked} new pixels masked or unmasked for iteration {iteration:02d}.")
 
     return new_pixels_masked
 
 
-def refine_offsets(images: list[Image]) -> np.ndarray:
-    """Computes changes to the offsets defined for each image from the astrometric reference."""
+def refine_offsets(images: list[Image], use_vmask: bool = True) -> np.ndarray:
+    """
+    Computes changes to the offsets defined for each image from the astrometric reference.
+
+    Returns the array of (beta, gamma) of Eq. 15 of the paper *as subtracted from* the stored
+    offsets, i.e. on return im.dx_subpix has been decreased by delta_xy[k, 0].
+
+    Differences from the original:
+      * pixels flagged as outliers (cosmic rays, variables) are excluded (use_vmask);
+      * im.vmask_delta is set to None, which makes the next solve_linear call rebuild the whole
+        reference image (the original set an all-False array, which rebuilt nothing);
+      * an image with no usable gradient information is skipped instead of raising LinAlgError.
+    """
 
     delta_xy = np.zeros((len(images), 2))
 
@@ -545,17 +642,25 @@ def refine_offsets(images: list[Image]) -> np.ndarray:
         # im.inv_var is already set to zero for saturated pixels.
         # For this function we don't want to count adjacent pixels.
 
-        iv = minimum_filter(im.inv_var, size=5, mode="constant", cval=0.0)
+        w = im.inv_var * im.vmask if use_vmask else im.inv_var
+        iv = minimum_filter(w, size=5, mode="constant", cval=0.0)
 
-        A[0, 0] = np.sum(im.dRdx ** 2 * iv)
-        A[0, 1] = np.sum(im.dRdx * im.dRdy * iv)
-        A[1, 1] = np.sum(im.dRdy ** 2 * iv)
+        gx = im.dRdx * iv
+        gy = im.dRdy * iv
+
+        A[0, 0] = np.vdot(gx, im.dRdx)
+        A[0, 1] = np.vdot(gx, im.dRdy)
+        A[1, 1] = np.vdot(gy, im.dRdy)
         A[1, 0] = A[0, 1]
 
-        b[0] = -np.sum(im.difference * im.dRdx * iv)
-        b[1] = -np.sum(im.difference * im.dRdy * iv)
+        b[0] = -np.vdot(gx, im.difference)
+        b[1] = -np.vdot(gy, im.difference)
 
-        delta_xy[k, :] = np.linalg.solve(A, b)
+        try:
+            delta_xy[k, :] = np.linalg.solve(A, b)
+        except np.linalg.LinAlgError:
+            continue
+
         im.dx_subpix -= delta_xy[k, 0]
         im.dy_subpix -= delta_xy[k, 1]
 
@@ -572,8 +677,8 @@ def refine_offsets(images: list[Image]) -> np.ndarray:
             im.dy_int += 1
             im.dy_subpix -= 1.0
 
-        # This is a flag that forces a new oversampled construction for the whole image
-        im.vmask_delta = np.zeros_like(im.data, dtype=bool)
+        # Force a new oversampled construction for the whole image
+        im.vmask_delta = None
 
     return delta_xy
 
@@ -600,6 +705,7 @@ def plot_offsets(offsets: np.ndarray, output_dir: str) -> None:
     ax[1, 1].set_ylabel("N")
 
     plt.savefig(f"{output_dir}/offsets.png")
+    plt.close(fig)
 
 
 if __name__ == '__main__':

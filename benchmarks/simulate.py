@@ -48,6 +48,57 @@ def load_epsf(psf_file: str, index: int = 4, half_width: int = 12, swap_axes: bo
     return RectBivariateSpline(u, u, d, kx=3, ky=3)
 
 
+class VariableEPSF:
+    """
+    Spatially variable ePSF for the simulator: the 3 x 3 WebbPSF grid, bilinearly interpolated in
+    detector position, with the departures from the central PSF multiplied by `amplification`
+    (1 = the model's own variation, about 5% in peak across a detector).
+
+    `scale` maps simulator pixel coordinates to the grid's detector coordinates (e.g. 4096 / size, so that
+    a small simulated image spans the whole detector's PSF variation).
+
+    __call__(x, y, dx, dy) evaluates the ePSF of a star at simulator position (x, y) on offsets dx, dy
+    (grids, as RectBivariateSpline), normalised like load_epsf.
+    """
+
+    def __init__(self, psf_file: str, scale: float, amplification: float = 1.0, half_width: int = 12,
+                 swap_axes: bool = False):
+        with fits.open(psf_file) as f:
+            n = int(f[0].header["NUM_PSFS"])
+            pos = []
+            for k in range(n):
+                yv, xv = (float(v) for v in f[0].header[f"DET_YX{k}"].strip("()").split(","))
+                pos.append((xv, yv))
+        self.pos = np.array(pos)
+        self.splines = [load_epsf(psf_file, index=k, half_width=half_width, swap_axes=swap_axes) for k in range(n)]
+        self.xg = np.unique(self.pos[:, 0])
+        self.yg = np.unique(self.pos[:, 1])
+        self.centre = int(np.argmin(np.hypot(self.pos[:, 0] - self.xg.mean(), self.pos[:, 1] - self.yg.mean())))
+        self.scale = scale
+        self.amplification = amplification
+
+    def weights(self, x: float, y: float):
+        X = min(max(x * self.scale, self.xg[0]), self.xg[-1])
+        Y = min(max(y * self.scale, self.yg[0]), self.yg[-1])
+        i = min(np.searchsorted(self.xg, X, side="right") - 1, len(self.xg) - 2)
+        j = min(np.searchsorted(self.yg, Y, side="right") - 1, len(self.yg) - 2)
+        tx = (X - self.xg[i]) / (self.xg[i + 1] - self.xg[i])
+        ty = (Y - self.yg[j]) / (self.yg[j + 1] - self.yg[j])
+        w = {}
+        for (a, b, wt) in ((i, j, (1 - tx) * (1 - ty)), (i + 1, j, tx * (1 - ty)), (i, j + 1, (1 - tx) * ty),
+                           (i + 1, j + 1, tx * ty)):
+            k = int(np.flatnonzero((self.pos[:, 0] == self.xg[a]) & (self.pos[:, 1] == self.yg[b]))[0])
+            w[k] = w.get(k, 0.0) + wt
+        # P = Pc + A * (sum w_k P_k - Pc)
+        A = self.amplification
+        w = {k: A * v for k, v in w.items()}
+        w[self.centre] = w.get(self.centre, 0.0) + (1.0 - A)
+        return w
+
+    def __call__(self, x, y, dx, dy):
+        return sum(wt * self.splines[k](dx, dy) for k, wt in self.weights(x, y).items() if wt != 0.0)
+
+
 def pspl(t, t0, tE, u0):
     u = np.sqrt(u0 ** 2 + ((t - t0) / tE) ** 2)
     return (u ** 2 + 2) / (u * np.sqrt(u ** 2 + 4))
@@ -56,11 +107,17 @@ def pspl(t, t0, tE, u0):
 def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, star_density: float = 0.03,
              n_events: int = 12, n_saturated: int = 2, cr_rate: float = 2e-4, max_dither: float = 2.5,
              seed: int = 1, root: str = "sim_t", half_width: int = 10, dither_error: float = 0.0,
-             swap_psf_axes: bool = False, sky: float = SKY,
+             swap_psf_axes: bool = False, sky: float = SKY, psf_variation: float = None,
              event_flux: tuple = (0.0, 400.0), event_u0: tuple = (0.1, 0.03)) -> dict:
     rng = np.random.default_rng(seed)
     os.makedirs(outdir, exist_ok=True)
     epsf = load_epsf(psf_file, half_width=half_width, swap_axes=swap_psf_axes)
+    vpsf = None
+    if psf_variation is not None:
+        # PSF varying across the simulated image as across a whole 4096-pixel detector
+        vpsf = VariableEPSF(psf_file, scale=4096.0 / size, amplification=psf_variation,
+                            half_width=half_width, swap_axes=swap_psf_axes)
+        star_weights = None
 
     # Stars (reference-frame coordinates, [x, y]), steep luminosity function
     n_stars = int(star_density * size * size)
@@ -94,6 +151,9 @@ def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, s
     hw = half_width
     offs = np.arange(-hw, hw + 1)
 
+    if vpsf is not None:
+        star_weights = [vpsf.weights(xs[s], ys[s]) for s in range(n_stars)]
+
     for k in range(n_images):
         rate = np.full((size, size), float(sky))  # [x, y]
         fk = flux.copy()
@@ -106,7 +166,12 @@ def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, s
             x0, y0 = ix[s], iy[s]
             if x0 < -hw or y0 < -hw or x0 >= size + hw or y0 >= size + hw:
                 continue
-            stamp = fk[s] * epsf(x0 + offs - xk[s], y0 + offs - yk[s])
+            if vpsf is None:
+                stamp = fk[s] * epsf(x0 + offs - xk[s], y0 + offs - yk[s])
+            else:
+                # the PSF of a star depends on its position (xs, ys), not on the dither
+                stamp = fk[s] * sum(wt * vpsf.splines[g](x0 + offs - xk[s], y0 + offs - yk[s])
+                                    for g, wt in star_weights[s].items() if wt != 0.0)
             a0, a1 = max(0, x0 - hw), min(size, x0 + hw + 1)
             b0, b1 = max(0, y0 - hw), min(size, y0 + hw + 1)
             rate[a0:a1, b0:b1] += stamp[a0 - x0 + hw:a1 - x0 + hw, b0 - y0 + hw:b1 - y0 + hw]
@@ -142,7 +207,9 @@ def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, s
         hdul.writeto(f"{outdir}/{root}{k:04d}.fits", overwrite=True)
 
     truth = dict(xs=xs, ys=ys, flux=flux, dx=dx, dy=dy, ex=ex, ey=ey, ev_idx=ev_idx, ev_u0=ev_u0, ev_tE=ev_tE,
-                 t0=t0, t=t, sat_idx=sat_idx)
+                 t0=t0, t=t, sat_idx=sat_idx, psf_file=psf_file, psf_index=4, half_width=half_width,
+                 psf_variation=np.nan if psf_variation is None else psf_variation, psf_scale=4096.0 / size,
+                 swap_psf_axes=swap_psf_axes)
     np.savez(f"{outdir}/truth.npz", **truth)
     return truth
 
@@ -158,10 +225,14 @@ if __name__ == "__main__":
     p.add_argument("--dither-error", type=float, default=0.0)
     p.add_argument("--swap-psf-axes", action="store_true")
     p.add_argument("--sky", type=float, default=SKY)
+    p.add_argument("--psf-variation", type=float, default=None,
+                   help="use a spatially variable PSF (the grid's variation across a whole detector, times this factor)")
     p.add_argument("--event-flux", type=float, nargs=2, default=(0.0, 400.0), help="baseline flux range of event stars")
     p.add_argument("--event-u0", type=float, nargs="+", default=(0.1, 0.03))
+    p.add_argument("--n-events", type=int, default=12)
     p.add_argument("--cr-rate", type=float, default=2e-4, help="cosmic-ray hits per pixel per image")
     a = p.parse_args()
     simulate(a.outdir, a.psf, size=a.size, n_images=a.n_images, star_density=a.density, seed=a.seed,
              dither_error=a.dither_error, swap_psf_axes=a.swap_psf_axes, sky=a.sky, cr_rate=a.cr_rate,
-             event_flux=tuple(a.event_flux), event_u0=tuple(a.event_u0))
+             event_flux=tuple(a.event_flux), event_u0=tuple(a.event_u0),
+             psf_variation=a.psf_variation, n_events=a.n_events)

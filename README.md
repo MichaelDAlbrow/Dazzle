@@ -103,6 +103,30 @@ Outputs (all FITS):
 
 `benchmarks/fits_to_roman_asdf.py` converts the simulated FITS images into Level-2 ASDF files for testing.
 
+# Empirical ePSF
+
+`tests/make_epsf.py` builds a spatially variable effective PSF from the oversampled images of a
+`test_difference_images.py` run (all sections), for use in the photometry instead of a model PSF:
+
+```bash
+python ~/Packages/Dazzle/tests/make_epsf.py config.json
+```
+
+It picks bright, unsaturated PSF stars in every section, models and subtracts their neighbours, and fits each
+sample of the ePSF as a polynomial in detector position (degree 2 by default). The result,
+`<output_dir>/epsf/epsf_grid.fits`, is a 5 x 5 grid in WebbPSF format; set `"psf_file"` to it in the
+configuration and `test_photometry.py` uses it (and its orientation) automatically. Also written:
+`epsf_stars.fits` (the PSF stars) and `epsf.png` (the ePSF across the detector, its variation, the stars).
+
+Options go in an `"epsf"` block of the configuration, e.g. `"epsf": {"degree": 2, "grid": 5, "psf_snr_min": 60}`;
+see `dazzle/epsf.py` (`DEFAULTS`) for all of them. The ePSF is normalised within `half_width` (12) pixels.
+
+It works on existing runs; newer runs of `test_difference_images.py` also record each section's geometry in the
+oversampled image header and write `coverage.fits` (the fraction of images with a usable pixel), which makes it
+faster. On simulations with a strongly varying PSF in a crowded field, the ePSF matches the true one to 0.15% of
+the peak (rms within 3 pixels), and its contribution to star-to-star flux errors is about 0.4%
+(`benchmarks/check_epsf.py`, `benchmarks/epsf_photometry.py`).
+
 # Changes since the paper version
 
 The code used for the paper is tagged `paper-v1`. The current version is a reviewed and optimised

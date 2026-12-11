@@ -238,6 +238,12 @@ if __name__ == "__main__":
     if PSF_file is None:
         raise FileNotFoundError(f"PSF grid {PSF_name} not found; set \"psf_file\" in {sys.argv[1]}.")
 
+    # An empirical ePSF from make_epsf.py says in its header which way round it is; for other grids
+    # keep the setting at the top of this script.
+    if not photometry.psf_axes_swapped(PSF_file):
+        photometry.SWAP_PSF_AXES = False
+    print(f"PSF grid: {PSF_file} (SWAP_PSF_AXES = {photometry.SWAP_PSF_AXES})")
+
     #
     #   Set up image sections
     #

@@ -75,6 +75,27 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
     output_yrange = (int(-min(im.dy_int for im in images)) + margin,
                      images[0].data.shape[1] - int(max(im.dy_int for im in images)) - 1)
 
+    # Section geometry, for the files written below (and for dazzle.epsf)
+    geometry = {"DZSECX0": (int(input_xrange[0]), "detector x of the section's first pixel"),
+                "DZSECY0": (int(input_yrange[0]), "detector y of the section's first pixel"),
+                "DZXR0": (int(output_xrange[0]), "output x range (section pixels), start"),
+                "DZXR1": (int(output_xrange[1]), "output x range (section pixels), end"),
+                "DZYR0": (int(output_yrange[0]), "output y range (section pixels), start"),
+                "DZYR1": (int(output_yrange[1]), "output y range (section pixels), end"),
+                "OVERSAMP": (10, "oversampling factor"),
+                "EXPANDF": (float(expand_factor), "basis-function expansion factor")}
+
+    # Fraction of the input images with a usable pixel at each output pixel (low around saturated stars
+    # and bad pixels). Used by dazzle.epsf to choose PSF stars.
+    nx_out = output_xrange[1] - output_xrange[0]
+    ny_out = output_yrange[1] - output_yrange[0]
+    coverage = np.zeros((nx_out, ny_out), dtype=np.float32)
+    for im in images:
+        coverage += im.inv_var[output_xrange[0] + im.dx_int:output_xrange[1] + im.dx_int,
+                               output_yrange[0] + im.dy_int:output_yrange[1] + im.dy_int] > 0
+    utils.write_as_fits(f"{output_dir}/coverage.fits", coverage / len(images), dtype=np.float32,
+                        supplementary_header=geometry)
+
     theta = None
 
     n_masked_pixels = 1
@@ -97,7 +118,10 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
             if iteration == int(config_data["difference_image_iterations"]):
                 print(f"Computing and writing oversampled image for {label}")
                 z = dazzle.evaluate_bipolynomial_basis(theta, output_xrange, output_yrange, expand_factor=expand_factor)
-                utils.write_as_fits(f"{output_dir}/oversampled_{iteration:02d}.fits", z, dtype=np.float32)
+                # The header records where the samples are: sample I is at detector
+                # x = DZSECX0 + DZXR0 - 0.5 + I / OVERSAMP (reference-image frame), likewise y.
+                utils.write_as_fits(f"{output_dir}/oversampled_{iteration:02d}.fits", z, dtype=np.float32,
+                                    supplementary_header=geometry)
                 del z
                 write_difference_images = True
 

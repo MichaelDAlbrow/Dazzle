@@ -95,6 +95,16 @@ def read_psf_grid(f_name: str) -> 'GriddedPSFModel':
         return GriddedPSFModel.read(f_name, format="webbpsf")
 
 
+def psf_axes_swapped(f_name: str) -> bool:
+    """
+    The SWAP_PSF_AXES setting appropriate for a PSF grid file: False for an empirical ePSF made by
+    dazzle.epsf (header DZORIENT = 'DIRECT', planes stored [detector y, detector x]), True otherwise
+    (the convention of the original code for WebbPSF grids).
+    """
+    with fits.open(f_name) as f:
+        return str(f[0].header.get("DZORIENT", "")).upper() != "DIRECT"
+
+
 def fit_psf(psf: np.ndarray, im: np.ndarray, inv_var: np.ndarray) -> tuple[float, float]:
     """
     Optimal fit of psf to im.

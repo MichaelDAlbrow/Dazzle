@@ -127,6 +127,35 @@ faster. On simulations with a strongly varying PSF in a crowded field, the ePSF 
 the peak (rms within 3 pixels), and its contribution to star-to-star flux errors is about 0.4%
 (`benchmarks/check_epsf.py`, `benchmarks/epsf_photometry.py`).
 
+# Variable stars
+
+`tests/find_variables.py` searches the difference images of a `test_difference_images.py` run for variable
+objects of every kind (periodic, stochastic, single events), not only microlensing:
+
+```bash
+python ~/Packages/Dazzle/tests/find_variables.py config.json
+```
+
+For each section it filters every difference image with the PSF and builds variability maps: a robust,
+clipped chi-squared about the mean, and a lag-1 statistic (sum of products of successive deviations in time
+order), which picks up slow, correlated variation that is invisible epoch by epoch while ignoring single cosmic
+rays. Both are converted to significances in robust units; candidates are local maxima above `threshold` (8).
+Each candidate is then measured with PSF photometry at a refined position, and its light curve characterised:
+Lomb-Scargle period and false-alarm probability (with a check for eclipsing binaries found at half their
+period), amplitude, skewness, and a class: `periodic`, `single event (brightening/dimming)`, `variable`
+(aperiodic but coherent), `excess scatter`, `weak`, `artefact?` (flux correlated with the dither phase),
+`near saturated star` or `too few points`.
+
+Use the ePSF (`"psf_file"`); options go in a `"variables"` block, e.g. `"variables": {"threshold": 10}`; see
+`dazzle/variability.py` (`DEFAULTS`). `DAZZLE_PROCESSES` sets the number of sections processed at once.
+Output, in `<output_dir>`: `variables.fits` (all candidates with positions, RA/Dec, significances, periods,
+classes, sorted by significance) and `variables.png`; per section, `variables/var_maps.fits` (significance maps),
+`candidates.fits`, and a light curve (`var_NNNN.phot`: time in minutes, flux, error, chi2, MJD) and plot for each
+candidate. Times come from the image MJDs. On a simulation (160 epochs, 15-minute cadence), 49 of 51 injected
+variables were found (all sinusoidal and microlensing, 15/16 eclipsing, 14/15 stochastic); periods were right
+for most, but eclipsing binaries with equal eclipses keep half their period, periodic classification needs at
+least 2.5 cycles, and long microlensing events are classed `variable`.
+
 # Changes since the paper version
 
 The code used for the paper is tagged `paper-v1`. The current version is a reviewed and optimised

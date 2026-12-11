@@ -217,6 +217,15 @@ def read_image_metadata(f_name: str) -> dict:
     return meta
 
 
+def read_wcs(f_name: str):
+    """The WCS of an input image (astropy WCS for FITS, gwcs for ASDF), without reading its pixels."""
+    if image_format(f_name) == "asdf":
+        with _open_asdf(f_name) as m:
+            return m.meta.wcs
+    with fits.open(f_name) as f:
+        return WCS(f[0].header)
+
+
 # --------------------------------------------------------------------------------------------------
 #  Pixels
 # --------------------------------------------------------------------------------------------------

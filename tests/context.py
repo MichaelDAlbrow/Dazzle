@@ -13,3 +13,4 @@ from dazzle import photometry
 from dazzle import detect
 from dazzle import image_io
 from dazzle import epsf
+from dazzle import variability

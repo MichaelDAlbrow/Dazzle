@@ -143,6 +143,22 @@ def difference_image_files(config_data: dict, section_dir: str, iteration: int) 
     return files
 
 
+def find_psf_file(config_data: dict, script_file: str,
+                  name: str = "wfi_sca01_f146_fovp101_samp10_npsf9.fits") -> str | None:
+    """The PSF grid for a run: "psf_file" in the configuration if given, else PSFs/<name> in this package,
+    else PSFs/<name> in a copy of the original repository alongside it; None if none exists."""
+    if config_data.get("psf_file"):
+        f = os.path.expanduser(config_data["psf_file"])
+        if not os.path.isfile(f):
+            raise FileNotFoundError(f"psf_file {f} not found.")
+        return os.path.abspath(f)
+    here = os.path.dirname(os.path.abspath(script_file))
+    for c in (f"{here}/../PSFs/{name}", f"{here}/../../Dazzle/PSFs/{name}"):
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
 def write_as_fits(f_name: str, data: np.ndarray, supplementary_data: dict = None, supplementary_header: dict = None,
                   overwrite: bool = True, dtype=np.double) -> None:
     """

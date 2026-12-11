@@ -85,6 +85,19 @@ class Image:
             raise e
 
 
+def mask_outside_output(images: list, xrange: tuple, yrange: tuple) -> None:
+    """
+    Give zero weight to the pixels of each difference image outside the section's output range (shifted
+    by the image's integer offset). There the reference image is not defined and the difference image
+    holds the raw data, which must not enter the photometry of stars near the section edges.
+    """
+    for im in images:
+        keep = np.zeros(im.inv_var.shape, dtype=bool)
+        keep[max(0, xrange[0] + im.dx_int):max(0, xrange[1] + im.dx_int),
+             max(0, yrange[0] + im.dy_int):max(0, yrange[1] + im.dy_int)] = True
+        im.inv_var = np.where(keep, im.inv_var, 0).astype(im.inv_var.dtype)
+
+
 def read_psf_grid(f_name: str) -> 'GriddedPSFModel':
     """Read PSF grid created by WebbPSF."""
 

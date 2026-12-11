@@ -200,6 +200,14 @@ def process_image_section(config_data: dict, psf_file: str, label: str, image_of
 
     images = [photometry.Image(f) for f in files]
 
+    # Outside the section's output range the difference images hold raw data: give it zero weight
+    try:
+        from context import epsf
+        sec = next(s for s in epsf.sections_from_config(config_data) if s.label == label)
+        photometry.mask_outside_output(images, sec.xrange, sec.yrange)
+    except (FileNotFoundError, StopIteration, ValueError) as e:
+        print(f"{label}: could not determine the output range ({e}); stars near the section edges may be affected")
+
     # The PSF grid is read in each worker process (it does not need to be pickled, and the
     # module-level variable of the original script was undefined in spawned workers).
     psf_grid = photometry.read_psf_grid(psf_file)

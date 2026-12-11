@@ -108,7 +108,8 @@ def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, s
              n_events: int = 12, n_saturated: int = 2, cr_rate: float = 2e-4, max_dither: float = 2.5,
              seed: int = 1, root: str = "sim_t", half_width: int = 10, dither_error: float = 0.0,
              swap_psf_axes: bool = False, sky: float = SKY, psf_variation: float = None,
-             event_flux: tuple = (0.0, 400.0), event_u0: tuple = (0.1, 0.03)) -> dict:
+             event_flux: tuple = (0.0, 400.0), event_u0: tuple = (0.1, 0.03), n_periodic: int = 0,
+             n_stochastic: int = 0, variable_flux: tuple = (150.0, 3000.0)) -> dict:
     rng = np.random.default_rng(seed)
     os.makedirs(outdir, exist_ok=True)
     epsf = load_epsf(psf_file, half_width=half_width, swap_axes=swap_psf_axes)
@@ -139,6 +140,48 @@ def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, s
     ev_u0 = rng.choice(list(event_u0), len(ev_idx))
     ev_tE = np.full(len(ev_idx), 400.0)
 
+    # Periodic and stochastic variables (a separate random stream, so that data sets made without them
+    # are unchanged). Times in minutes; the multiplicative light curves are stored in var_curve.
+    vrng = np.random.default_rng(seed + 1000)
+    pool = np.where((xs > margin) & (xs < size - margin) & (ys > margin) & (ys < size - margin)
+                    & (flux > variable_flux[0]) & (flux < variable_flux[1]))[0]
+    pool = np.setdiff1d(pool, np.concatenate([sat_idx, ev_idx]))
+    n_var = min(n_periodic + n_stochastic, len(pool))
+    var_idx = vrng.choice(pool, n_var, replace=False)
+    var_type, var_period, var_amp = [], [], []
+    var_curve = np.ones((n_var, n_images))
+    span = n_images * 15.0
+    for q in range(n_var):
+        if q < n_periodic:
+            P = float(np.exp(vrng.uniform(np.log(60.0), np.log(span / 2.0))))   # 1 hour to half the span
+            A = float(vrng.uniform(0.05, 0.3))
+            phase = (t / P + vrng.uniform()) % 1.0
+            if vrng.uniform() < 0.5:
+                var_type.append("sine")
+                var_curve[q] = 1.0 + A * np.sin(2 * np.pi * phase)
+            else:
+                # detached eclipsing binary: primary and secondary eclipses, width 5% of the period
+                var_type.append("eclipse")
+                w = 0.05
+                d1 = np.minimum(np.abs(phase - 0.0), np.abs(phase - 1.0))
+                d2 = np.abs(phase - 0.5)
+                var_curve[q] = 1.0 - A * np.exp(-0.5 * (d1 / (w / 2.355)) ** 2) - 0.5 * A * np.exp(-0.5 * (d2 / (w / 2.355)) ** 2)
+            var_period.append(P)
+        else:
+            # damped random walk, time scale 2 - 20 hours
+            tau = float(vrng.uniform(120.0, 1200.0))
+            sig = float(vrng.uniform(0.05, 0.2))
+            x = np.zeros(n_images)
+            x[0] = vrng.normal(0, sig)
+            for k in range(1, n_images):
+                a = np.exp(-(t[k] - t[k - 1]) / tau)
+                x[k] = a * x[k - 1] + sig * np.sqrt(1 - a * a) * vrng.normal()
+            var_type.append("stochastic")
+            var_curve[q] = np.clip(1.0 + x, 0.05, None)
+            var_period.append(np.nan)
+            A = sig
+        var_amp.append(A)
+
     # Dithers: image 0 is the reference
     dx = rng.uniform(-max_dither, max_dither, n_images)
     dy = rng.uniform(-max_dither, max_dither, n_images)
@@ -158,6 +201,8 @@ def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, s
         rate = np.full((size, size), float(sky))  # [x, y]
         fk = flux.copy()
         fk[ev_idx] *= pspl(t[k], t0, ev_tE, ev_u0)
+        if n_var:
+            fk[var_idx] *= var_curve[:, k]
         xk = xs + dx[k]
         yk = ys + dy[k]
         ix = np.rint(xk).astype(int)
@@ -209,7 +254,8 @@ def simulate(outdir: str, psf_file: str, size: int = 256, n_images: int = 192, s
     truth = dict(xs=xs, ys=ys, flux=flux, dx=dx, dy=dy, ex=ex, ey=ey, ev_idx=ev_idx, ev_u0=ev_u0, ev_tE=ev_tE,
                  t0=t0, t=t, sat_idx=sat_idx, psf_file=psf_file, psf_index=4, half_width=half_width,
                  psf_variation=np.nan if psf_variation is None else psf_variation, psf_scale=4096.0 / size,
-                 swap_psf_axes=swap_psf_axes)
+                 swap_psf_axes=swap_psf_axes, var_idx=var_idx, var_type=np.array(var_type, dtype=str),
+                 var_period=np.array(var_period), var_amp=np.array(var_amp), var_curve=var_curve)
     np.savez(f"{outdir}/truth.npz", **truth)
     return truth
 
@@ -230,9 +276,12 @@ if __name__ == "__main__":
     p.add_argument("--event-flux", type=float, nargs=2, default=(0.0, 400.0), help="baseline flux range of event stars")
     p.add_argument("--event-u0", type=float, nargs="+", default=(0.1, 0.03))
     p.add_argument("--n-events", type=int, default=12)
+    p.add_argument("--n-periodic", type=int, default=0, help="sinusoidal and eclipsing variables")
+    p.add_argument("--n-stochastic", type=int, default=0, help="damped-random-walk variables")
     p.add_argument("--cr-rate", type=float, default=2e-4, help="cosmic-ray hits per pixel per image")
     a = p.parse_args()
     simulate(a.outdir, a.psf, size=a.size, n_images=a.n_images, star_density=a.density, seed=a.seed,
              dither_error=a.dither_error, swap_psf_axes=a.swap_psf_axes, sky=a.sky, cr_rate=a.cr_rate,
              event_flux=tuple(a.event_flux), event_u0=tuple(a.event_u0),
-             psf_variation=a.psf_variation, n_events=a.n_events)
+             psf_variation=a.psf_variation, n_events=a.n_events, n_periodic=a.n_periodic,
+             n_stochastic=a.n_stochastic)

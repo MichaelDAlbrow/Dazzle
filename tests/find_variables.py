@@ -47,7 +47,8 @@ from context import utils, photometry, variability, image_io, epsf  # noqa: E402
 CADENCE = 15.0  # minutes; only used if the difference images carry no exposure times
 
 
-def process_section(config: dict, psf_file: str, zones: list, label: str, origin: tuple, ranges: tuple) -> Table | None:
+def process_section(config: dict, psf_file: str, zones: list, label: str, origin: tuple, ranges: tuple,
+                    reference: tuple = None) -> Table | None:
 
     p = {**variability.DEFAULTS, **config.get("variables", {})}
     section_dir = f"{config['output_dir']}{label}"
@@ -68,17 +69,41 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
     kernel = variability.psf_kernel(psf_file, origin[0] + nx / 2, origin[1] + ny / 2, int(p["kernel_radius"]))
     maps = variability.variability_maps(images, kernel, clip=p["clip"], chi2_clip=p["chi2_clip"],
                                         xrange=ranges[0], yrange=ranges[1], verbose=False)
+    if reference is not None:
+        try:
+            ref_os = epsf.load_oversampled(reference[0])
+            maps["ref_flux"] = variability.reference_flux(ref_os, reference[1], kernel, maps, ranges[0][0], ranges[1][0])
+            del ref_os
+            # the residuals around saturated stars must not set the normal level of variability
+            if zones:
+                xs = np.arange(maps["chi2nu"].shape[0]) - maps["dx_max"] + origin[0]
+                ys = np.arange(maps["chi2nu"].shape[1]) - maps["dy_max"] + origin[1]
+                sm = np.ones(maps["chi2nu"].shape, dtype=bool)
+                for zx, zy, _, zr in zones:
+                    ix = np.abs(xs - zx) <= zr
+                    iy = np.abs(ys - zy) <= zr
+                    if ix.any() and iy.any():
+                        sub = (xs[ix, None] - zx) ** 2 + (ys[None, iy] - zy) ** 2 <= zr ** 2
+                        sm[np.ix_(ix, iy)] &= ~sub
+                maps["stats_mask"] = sm
+        except Exception as e:  # noqa: BLE001
+            print(f"{label}: no reference brightness ({e}); significance not normalised by brightness")
     S, valid, _, s_lag, s_chi = variability.significance_map(maps, p)
     hdr = {"DXMAX": (maps["dx_max"], "reference x = map x - DXMAX"), "DYMAX": (maps["dy_max"], "reference y = map y - DYMAX"),
            "SECX0": (int(origin[0]), "detector x of the section origin"), "SECY0": (int(origin[1]), "detector y of the section origin")}
     utils.write_as_fits(f"{out}/var_maps.fits", S, dtype=np.float32, supplementary_header=hdr,
                         supplementary_data={"SIG_LAG": s_lag.astype(np.float32), "SIG_CHI2": s_chi.astype(np.float32),
                                             "CHI2NU": maps["chi2nu"].astype(np.float32), "ZLAG": maps["z_lag"].astype(np.float32),
-                                            "MEAN": maps["mean"].astype(np.float32), "NEPOCH": maps["n"].astype(np.int16)})
+                                            "MEAN": maps["mean"].astype(np.float32), "NEPOCH": maps["n"].astype(np.int16),
+                                            **({"REFFLUX": maps["ref_flux"].astype(np.float32)} if "ref_flux" in maps else {})})
 
     # 2. candidates
     cands = variability.find_candidates(maps, p)
+    n_above = int(np.sum(valid & (S >= p["threshold"])))
     print(f"{label}: {len(cands)} candidates above {p['threshold']:g} sigma ({time.time() - t0:.0f} s for the maps)")
+    if len(cands) >= p["max_candidates"]:
+        print(f"{label}: WARNING: the candidate limit (max_candidates = {p['max_candidates']}) was reached "
+              f"({n_above} pixels above the threshold); only the most significant are measured")
     if len(cands) == 0:
         return None
 
@@ -103,7 +128,8 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
             print(f"{label} candidate {m}: {e}")
             continue
         x, y = (float(v) for v in r["position"])
-        info = variability.characterise(t_days, r["flux"], r["err_flux"], (x + dx) % 1.0, (y + dy) % 1.0, p)
+        info = variability.characterise(t_days, r["flux"], r["err_flux"], (x + dx) % 1.0, (y + dy) % 1.0, p,
+                                        dither_x=dx, dither_y=dy)
         d_sat, a_sat = variability.saturation_distance(origin[0] + x, origin[1] + y, zones)
         info["near_saturated"] = bool(d_sat <= 0)
         info["saturation_distance"] = d_sat
@@ -169,7 +195,7 @@ if __name__ == "__main__":
     sy = (config_data["input_yrange"][1] - config_data["input_yrange"][0]) // splits
     # section geometry (origin and output range), as reconstructed for the ePSF
     sections = {sec.label: sec for sec in epsf.sections_from_config(config_data)}
-    labels, origins, ranges = [], [], []
+    labels, origins, ranges, references = [], [], [], []
     for i in range(splits):
         for j in range(splits):
             lab = f"_{i}_{j}"
@@ -177,6 +203,7 @@ if __name__ == "__main__":
                 labels.append(lab)
                 origins.append((sections[lab].x0, sections[lab].y0))
                 ranges.append((sections[lab].xrange, sections[lab].yrange))
+                references.append((sections[lab], sections[lab].oversample))
 
     # saturated cores (low coverage) in all sections, in detector coordinates: a star saturated in one
     # section leaves residuals in its neighbours too
@@ -193,14 +220,28 @@ if __name__ == "__main__":
     t_start = time.time()
     if MAX_PARALLEL_PROCESSES > 1 and len(labels) > 1:
         with Pool(min(len(labels), MAX_PARALLEL_PROCESSES)) as pool:
-            tables = pool.starmap(partial(process_section, config_data, psf_file, zones), zip(labels, origins, ranges))
+            tables = pool.starmap(partial(process_section, config_data, psf_file, zones), zip(labels, origins, ranges, references))
     else:
-        tables = [process_section(config_data, psf_file, zones, lab, org, rng) for lab, org, rng in zip(labels, origins, ranges)]
+        tables = [process_section(config_data, psf_file, zones, *args) for args in zip(labels, origins, ranges, references)]
 
     tables = [t for t in tables if t is not None and len(t)]
     if not tables:
         sys.exit("No candidates found.")
     t = vstack(tables)
+
+    # periods shared by many candidates are systematics (e.g. the exposure or dither pattern), not stars
+    per = np.asarray(t["class"]) == "periodic"
+    t["common_period"] = np.zeros(len(t), dtype=bool)
+    if per.sum() >= 5:
+        lp = np.log(np.asarray(t["period_hours"], dtype=float))
+        for k in np.nonzero(per)[0]:
+            n_same = np.sum(per & (np.abs(lp - lp[k]) < 0.005))
+            if n_same >= max(5, p["max_common_period"] * per.sum()):
+                t["common_period"][k] = True
+        t["class"] = t["class"].astype("U32")
+        t["class"][t["common_period"]] = "common period"
+        if t["common_period"].any():
+            print(f"{t['common_period'].sum()} periodic candidates share their period with many others: class 'common period'")
 
     # sky positions from the reference (first) image's WCS
     try:

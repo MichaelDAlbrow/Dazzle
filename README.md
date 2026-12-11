@@ -146,6 +146,16 @@ period), amplitude, skewness, and a class: `periodic`, `single event (brightenin
 (aperiodic but coherent), `excess scatter`, `weak`, `artefact?` (flux correlated with the dither phase),
 `near saturated star` or `too few points`.
 
+On real data the difference-image residuals of bright stars exceed their uncertainties (PSF, flat-field and
+sub-pixel errors), so every bright star would have a large chi-squared. The significances are therefore measured
+against stars of similar brightness: the median and scatter of each statistic at the centres of the reference
+image's stars are found as functions of their brightness (signal-to-noise ratio), and a candidate must stand out
+from those (`"brightness_normalise": false` turns this off). The lag-1 statistic is the autocorrelation of the
+deviations, which does not grow with underestimated errors, and the clipping limits scale with each pixel's own
+scatter. Periodic candidates are also checked against the dither pattern (class `artefact?`), periods shorter than
+`min_period_cadences` (4) cadences are not searched, and periods shared by many candidates are classed
+`common period`.
+
 Use the ePSF (`"psf_file"`); options go in a `"variables"` block, e.g. `"variables": {"threshold": 10}`; see
 `dazzle/variability.py` (`DEFAULTS`). `DAZZLE_PROCESSES` sets the number of sections processed at once.
 Output, in `<output_dir>`: `variables.fits` (all candidates with positions, RA/Dec, significances, periods,

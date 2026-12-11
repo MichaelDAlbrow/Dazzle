@@ -44,7 +44,13 @@ DEFAULTS = dict(
     min_separation=3,           # candidates are local maxima within this many pixels
     min_epoch_fraction=0.8,     # ignore pixels covered by fewer than this fraction of the epochs
     border=5,                   # ... and pixels this close to the edge of the stack
-    max_candidates=500,         # per section
+    max_candidates=500,         # per section (the most significant)
+    brightness_normalise=True,  # measure the significance against pixels of similar reference brightness
+    min_period_cadences=4.0,    # periodic: the period must be at least this many median cadences
+    max_common_period=0.02,     # periodic: a period shared (within 0.5%) by more than this fraction of all the
+                                #   periodic candidates of a run (and at least 5) is a systematic: 'common period'
+    dither_group_r2=0.5,        # artefact: more than this fraction of the variance explained by the mean flux at
+                                #   each distinct dither position (when positions repeat)
     fit_radius=3.0,             # photometry
     stamp_radius=5,
     position_search=1.0,        # pixels around the detection searched for the position
@@ -137,18 +143,32 @@ def variability_maps(images: list, kernel: np.ndarray, clip: float = 10.0, chi2_
     shape = (nx + dx_max - dx_min, ny + dy_max - dy_min)
 
     # robust mean: clipped weighted mean of the deviations, first about zero, then about that estimate
+    # (with, in the second pass, the scatter of the deviations in units of their uncertainties, from their mean
+    # absolute value: the clipping limits are scaled by it, so that the light curves of stars with residuals
+    # larger than their uncertainties, and of large-amplitude variables, are not clipped)
     mean = np.zeros(shape)
     for _ in range(2):
         S0 = np.zeros(shape)
         S1 = np.zeros(shape)
+        A = np.zeros(shape)
+        NA = np.zeros(shape)
         for F, s in _filtered_epochs(images, kernel, shape, dx_max, dy_max, xrange, yrange):
+            dev = (F - mean) * s
             S0 += s * s
-            S1 += np.clip((F - mean) * s, -clip, clip) * s
+            S1 += np.clip(dev, -clip, clip) * s
+            A += np.where(s > 0, np.minimum(np.abs(dev), clip), 0.0)
+            NA += s > 0
         with np.errstate(divide="ignore", invalid="ignore"):
             mean = mean + np.where(S0 > 0, S1 / S0, 0.0)
-    del S0, S1
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scatter = np.maximum(1.0, np.where(NA > 0, 1.2533 * A / np.maximum(NA, 1), 1.0))
+    del S0, S1, A, NA
+    lag_clip = clip * scatter
+    c2_clip = chi2_clip * scatter
 
     C2 = np.zeros(shape)
+    D2 = np.zeros(shape)
+    SS = np.zeros(shape)
     N = np.zeros(shape, dtype=np.int32)
     L = np.zeros(shape)
     NP = np.zeros(shape, dtype=np.int32)
@@ -156,8 +176,10 @@ def variability_maps(images: list, kernel: np.ndarray, clip: float = 10.0, chi2_
     for k, (F, s) in enumerate(_filtered_epochs(images, kernel, shape, dx_max, dy_max, xrange, yrange)):
         v = s > 0
         dev = (F - mean) * s
-        d = np.where(v, np.clip(dev, -clip, clip), 0.0)
-        C2 += np.where(v, np.clip(dev, -chi2_clip, chi2_clip) ** 2, 0.0)
+        d = np.where(v, np.clip(dev, -lag_clip, lag_clip), 0.0)
+        C2 += np.where(v, np.clip(dev, -c2_clip, c2_clip) ** 2, 0.0)
+        D2 += d * d
+        SS += s
         N += v
         both = v & (prev != 0)
         L += d * prev
@@ -169,9 +191,52 @@ def variability_maps(images: list, kernel: np.ndarray, clip: float = 10.0, chi2_
 
     with np.errstate(divide="ignore", invalid="ignore"):
         chi2nu = np.where(N > 1, C2 / (N - 1), 0.0)
-        z_lag = np.where(NP > 0, L / np.sqrt(NP), 0.0)
+        # lag-1 autocorrelation of the clipped deviations times sqrt(N): ~N(0, 1) for white noise whatever
+        # its amplitude, so underestimated uncertainties (e.g. residuals on bright stars) do not raise it
+        z_lag = np.where((NP > 0) & (D2 > 0), L / np.where(D2 > 0, D2, 1.0) * (N / np.sqrt(np.maximum(NP, 1))), 0.0)
+        s_mean = np.where(N > 0, SS / np.maximum(N, 1), 0.0)
 
-    return dict(mean=mean, chi2nu=chi2nu, z_lag=z_lag, n=N, n_images=len(images), dx_max=dx_max, dy_max=dy_max)
+    return dict(mean=mean, chi2nu=chi2nu, z_lag=z_lag, n=N, s_mean=s_mean, n_images=len(images),
+                dx_max=dx_max, dy_max=dy_max)
+
+
+def _background(image: np.ndarray, block: int = 32) -> np.ndarray:
+    """Smooth background: medians of block x block pixels (a low percentile in crowded fields would be
+    biased; the median of a block is dominated by sky and unresolved light), interpolated."""
+    from scipy.ndimage import zoom
+    nx, ny = image.shape
+    bx, by = max(1, nx // block), max(1, ny // block)
+    trimmed = image[:bx * (nx // bx), :by * (ny // by)]
+    med = np.median(trimmed.reshape(bx, nx // bx, by, ny // by), axis=(1, 3))
+    if bx == 1 and by == 1:
+        return np.full_like(image, med[0, 0])
+    z = zoom(med, (nx / bx, ny / by), order=1, mode="nearest", grid_mode=True)
+    out = np.empty_like(image)
+    out[:z.shape[0], :z.shape[1]] = z[:nx, :ny]
+    if z.shape[0] < nx:
+        out[z.shape[0]:, :] = out[z.shape[0] - 1:z.shape[0], :]
+    if z.shape[1] < ny:
+        out[:, z.shape[1]:] = out[:, z.shape[1] - 1:z.shape[1]]
+    return out
+
+
+def reference_flux(oversampled: np.ndarray, oversample: int, kernel: np.ndarray, maps: dict,
+                   xrange0: int, yrange0: int) -> np.ndarray:
+    """
+    PSF-filtered flux of the reference image on the stack frame of the maps, the measure of brightness
+    against which the variability statistics are normalised. The native-resolution reference is the
+    oversampled image sampled at pixel centres (sample oversample * i + oversample // 2 is reference pixel
+    output_range[0] + i).
+    """
+    native = np.asarray(oversampled, dtype=np.float64)[oversample // 2::oversample, oversample // 2::oversample]
+    native = native - _background(native)
+    filtered = fftconvolve(native, kernel[::-1, ::-1], mode="same") / np.sum(kernel ** 2)
+    out = np.zeros(maps["chi2nu"].shape)
+    x0, y0 = xrange0 + maps["dx_max"], yrange0 + maps["dy_max"]
+    nx = max(0, min(filtered.shape[0], out.shape[0] - x0))
+    ny = max(0, min(filtered.shape[1], out.shape[1] - y0))
+    out[x0:x0 + nx, y0:y0 + ny] = filtered[:nx, :ny]
+    return out
 
 
 # --------------------------------------------------------------------------------------------------
@@ -185,11 +250,56 @@ def _robust_scale(z: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return np.where(valid, (z - med) / scale, 0.0)
 
 
+def _binned_scale(z: np.ndarray, snr: np.ndarray, valid: np.ndarray, sample: np.ndarray, window: int = 25,
+                  quadratic: bool = True) -> np.ndarray:
+    """
+    (z - median) / robust scatter, both functions of the brightness (reference signal-to-noise ratio snr).
+    They are measured on the sample pixels (the centres of stars, and noise peaks on the sky) as
+    running medians over `window` neighbours in brightness, interpolated, and applied to every valid pixel.
+    Brighter than the brightest sample, the excess of the median and scatter over their faint (noise) values
+    is extrapolated as snr**2 if quadratic (residuals proportional to the flux), else held.
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+    zv, sv = z[sample], snr[sample]
+    n = zv.size
+    if n < 3 * window:
+        return _robust_scale(z, valid)
+    order = np.argsort(sv)
+    zv, sv = zv[order], sv[order]
+    x = np.arcsinh(snr / 2.0)
+    xv = np.arcsinh(sv / 2.0)
+    zw = sliding_window_view(zv, window)
+    med = np.median(zw, axis=1)
+    sc = 1.4826 * np.median(np.abs(zw - med[:, None]), axis=1)
+    xc = np.median(sliding_window_view(xv, window), axis=1)
+    snc = np.median(sliding_window_view(sv, window), axis=1)
+    # the faint end (noise peaks): the floor of the scatter and the zero point of the excess
+    faint = slice(0, max(1, len(med) // 5))
+    m0 = np.median(med[faint])
+    s0 = np.median(sc[faint])
+    if not s0 > 0:
+        s0 = np.min(sc[sc > 0]) if np.any(sc > 0) else 1.0
+    sc = np.maximum(sc, s0)
+    m_x = np.interp(x, xc, med)
+    s_x = np.interp(x, xc, sc)
+    if quadratic:
+        beyond = x > xc[-1]
+        ratio = (np.maximum(snr, 0) / max(snc[-1], 1e-300)) ** 2
+        m_x = np.where(beyond, m0 + max(med[-1] - m0, 0.0) * ratio, m_x)
+        s_x = np.where(beyond, s0 + max(sc[-1] - s0, 0.0) * ratio, s_x)
+    return np.where(valid, (z - m_x) / s_x, 0.0)
+
+
 def significance_map(maps: dict, params: dict = None) -> tuple:
     """
-    (significance, valid, channels): the larger of the two detection statistics (lag-1 and chi^2), each
-    in units of its own robust scatter over the valid region, and which of them is larger (0 = lag-1,
-    1 = chi^2).
+    (significance, valid, channels, s_lag, s_chi): the larger of the two detection statistics (lag-1 and
+    chi^2), each in units of its own robust scatter over the valid region, and which of them is larger
+    (0 = lag-1, 1 = chi^2).
+
+    If maps has "ref_flux" (PSF-filtered reference flux, see reference_flux), the median and scatter of each
+    statistic are measured as functions of the reference signal-to-noise ratio, i.e. against stars of
+    similar brightness. Then bright stars, whose difference-image residuals exceed their uncertainties
+    (PSF and flat-field errors, sub-pixel structure), are not all detected.
     """
     p = {**DEFAULTS, **(params or {})}
     valid = maps["n"] >= p["min_epoch_fraction"] * maps["n_images"]
@@ -197,8 +307,20 @@ def significance_map(maps: dict, params: dict = None) -> tuple:
     edge = np.zeros_like(valid)
     edge[b:-b, b:-b] = True
     valid &= edge
-    s_lag = _robust_scale(maps["z_lag"], valid)
-    s_chi = _robust_scale(maps["chi2nu"], valid)
+    if maps.get("ref_flux") is not None and p.get("brightness_normalise", True):
+        # normal level and scatter of each statistic as functions of brightness, outside saturated-star zones
+        size = 2 * int(p["min_separation"]) + 1
+        snr = maps["ref_flux"] * maps["s_mean"]
+        use = valid if maps.get("stats_mask") is None else valid & maps["stats_mask"]
+        # sample: the centres of the stars of the reference image (and, on the sky, its noise peaks), where
+        # the statistics are not biased upwards as at their own maxima
+        rf = maps["ref_flux"]
+        sample = use & (maximum_filter(rf, size=size) == rf)
+        s_lag = _binned_scale(maps["z_lag"], snr, valid, sample, quadratic=False)
+        s_chi = _binned_scale(maps["chi2nu"], snr, valid, sample)
+    else:
+        s_lag = _robust_scale(maps["z_lag"], valid)
+        s_chi = _robust_scale(maps["chi2nu"], valid)
     channel = (s_chi > s_lag).astype(np.int8)
     return np.maximum(s_lag, s_chi), valid, channel, s_lag, s_chi
 
@@ -209,7 +331,31 @@ def find_candidates(maps: dict, params: dict = None) -> Table:
     p = {**DEFAULTS, **(params or {})}
     S, valid, channel, s_lag, s_chi = significance_map(maps, p)
     size = 2 * int(p["min_separation"]) + 1
-    peaks = valid & (S >= p["threshold"]) & (maximum_filter(S, size=size, mode="constant") == S)
+    if maps.get("ref_flux") is not None and p.get("brightness_normalise", True):
+        # normalised by brightness, the significance is nearly flat across a star, so its maxima do not mark
+        # the star: take the maxima of the statistics themselves (star centres) that are significant
+        S = np.where(valid, S, -np.inf)
+        # (ranked by the significance in the channel whose maximum it is)
+        rank = np.full(S.shape, -np.inf)
+        for stat, sig in ((maps["chi2nu"], s_chi), (maps["z_lag"], s_lag)):
+            c = valid & (sig >= p["threshold"]) & (maximum_filter(stat, size=size, mode="constant") == stat)
+            rank = np.where(c, np.maximum(rank, sig), rank)
+        xi, yi = np.nonzero(np.isfinite(rank))
+        # one candidate per min_separation: the most significant
+        order = np.argsort(-rank[xi, yi])
+        taken = np.zeros_like(valid)
+        keep = []
+        r = int(p["min_separation"])
+        for k in order:
+            x, y = xi[k], yi[k]
+            if taken[x, y]:
+                continue
+            keep.append(k)
+            taken[max(0, x - r):x + r + 1, max(0, y - r):y + r + 1] = True
+        peaks = np.zeros_like(valid)
+        peaks[xi[keep], yi[keep]] = True
+    else:
+        peaks = valid & (S >= p["threshold"]) & (maximum_filter(S, size=size, mode="constant") == S)
     xi, yi = np.nonzero(peaks)
     order = np.argsort(-S[xi, yi])[:p["max_candidates"]]
     xi, yi = xi[order], yi[order]
@@ -301,6 +447,25 @@ def _dither_r2(flux, err, phase_x, phase_y) -> float:
     res = (flux - X @ coef) * w
     tot = (flux - np.average(flux, weights=w ** 2)) * w
     return float(1.0 - np.sum(res ** 2) / max(np.sum(tot ** 2), 1e-300))
+
+
+def _dither_group_r2(flux, err, dither_x, dither_y, resolution: float = 0.02) -> tuple:
+    """(r2, chance): fraction of the weighted variance explained by the mean flux at each distinct dither
+    position (offsets rounded to resolution pixels), and its expectation for noise, (G - 1) / (N - 1).
+    Catches residuals that repeat with the dither pattern (flat field, pixel-phase errors). (nan, nan) if
+    the positions hardly repeat (more than N / 4 distinct ones)."""
+    key = np.round(np.asarray(dither_x) / resolution).astype(np.int64) * 1000003 + \
+        np.round(np.asarray(dither_y) / resolution).astype(np.int64)
+    groups, inv = np.unique(key, return_inverse=True)
+    n, g = len(flux), len(groups)
+    if g < 2 or g > n / 4:
+        return np.nan, np.nan
+    w = 1.0 / err ** 2
+    sw = np.bincount(inv, weights=w)
+    gm = np.bincount(inv, weights=w * flux) / sw
+    tot = np.sum(w * (flux - np.average(flux, weights=w)) ** 2)
+    res = np.sum(w * (flux - gm[inv]) ** 2)
+    return float(1.0 - res / max(tot, 1e-300)), float((g - 1) / (n - 1))
 
 
 def _single_event(t, flux, err, span):
@@ -408,7 +573,8 @@ def isolated_outliers(flux: np.ndarray, err: np.ndarray, threshold: float = 8.0,
 
 
 def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.ndarray = None,
-                 phase_y: np.ndarray = None, params: dict = None) -> dict:
+                 phase_y: np.ndarray = None, params: dict = None, dither_x: np.ndarray = None,
+                 dither_y: np.ndarray = None) -> dict:
     """
     Variability statistics and class of one light curve (t in days).
 
@@ -434,7 +600,8 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     ok &= ~spikes
     out = dict(n=int(ok.sum()), n_spikes=int(spikes.sum()), n_outlying=0, mean=np.nan, coherence_amplitude=np.nan,
                coherence_phase=np.nan, skewness=np.nan, shape="", period_doubled=False, chi2nu=np.nan, amplitude=np.nan, z_lag=np.nan, period=np.nan,
-               ls_power=np.nan, fap=np.nan, dither_r2=np.nan, single=False, single_sign=0, single_start=np.nan,
+               ls_power=np.nan, fap=np.nan, dither_r2=np.nan, dither_group_r2=np.nan, dither_group_chance=np.nan,
+               single=False, single_sign=0, single_start=np.nan,
                single_end=np.nan, **{"class": "weak"})
     if ok.sum() < 20:
         out["class"] = "too few points"
@@ -454,7 +621,7 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
 
     dt = np.median(np.diff(t))
     fmin = 1.0 / span
-    fmax = 0.5 / dt
+    fmax = min(0.5 / dt, 1.0 / (p["min_period_cadences"] * dt)) if p["min_period_cadences"] > 0 else 0.5 / dt
     if fmax > fmin:
         ls = LombScargle(t, f, e)
         freq, power = ls.autopower(minimum_frequency=fmin, maximum_frequency=fmax, samples_per_peak=10)
@@ -470,10 +637,16 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     out["shape"] = "dips" if skew < -1.0 else ("peaks" if skew > 1.0 else "smooth")
     if phase_x is not None and phase_y is not None:
         out["dither_r2"] = _dither_r2(f, e, np.asarray(phase_x)[ok][order], np.asarray(phase_y)[ok][order])
+    if dither_x is not None and dither_y is not None:
+        out["dither_group_r2"], out["dither_group_chance"] = _dither_group_r2(
+            f, e, np.asarray(dither_x)[ok][order], np.asarray(dither_y)[ok][order])
     single, sign, t1, t2, _, _ = _single_event(t, f, e, span)
     out.update(single=single, single_sign=sign, single_start=t1, single_end=t2)
 
+    dg, dc = out["dither_group_r2"], out["dither_group_chance"]
     if np.isfinite(out["dither_r2"]) and out["dither_r2"] > p["artefact_r2"]:
+        cls = "artefact?"
+    elif np.isfinite(dg) and dg > p["dither_group_r2"] and dg > 3.0 * dc:
         cls = "artefact?"
     elif out["fap"] < p["fap_max"] and out["period"] * p["min_cycles"] < span and not single:
         cls = "periodic"

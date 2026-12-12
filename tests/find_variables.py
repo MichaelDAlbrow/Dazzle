@@ -121,6 +121,19 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
     psf_grid = photometry.read_psf_grid(psf_file)
     swap = photometry.psf_axes_swapped(psf_file)
 
+    # for the plots: the oversampled reference (cutouts, reference flux) and the WCS (sky coordinates)
+    ref_os = None
+    if reference is not None:
+        try:
+            ref_os = epsf.load_oversampled(reference[0])
+        except Exception as e:  # noqa: BLE001
+            print(f"{label}: no oversampled reference ({e})")
+    try:
+        wcs = image_io.read_wcs(utils.input_image_files(config)[0])
+    except Exception as e:  # noqa: BLE001  (the inputs may not be reachable)
+        wcs = None
+        print(f"{label}: no WCS ({e})")
+
     rows = []
     for m, c in enumerate(cands):
         try:
@@ -140,20 +153,64 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
         if info["near_saturated"] and info["class"] in ("variable", "excess scatter", "weak", "artefact?", "too few points"):
             info["class"] = "near saturated star"
         name = f"var_{m:04d}"
+        xd, yd = origin[0] + x, origin[1] + y
+        ra = dec = np.nan
+        if wcs is not None:
+            try:
+                ra, dec = image_io.pixel_to_sky(wcs, xd, yd)
+            except Exception:  # noqa: BLE001
+                pass
+        ref_flux = np.nan
+        if ref_os is not None and psf_grid is not None:
+            try:
+                sp = photometry.StarPSF(psf_grid, xd, yd, half_width=4.0, swap_axes=swap)
+                ref_flux = variability.reference_star_flux(ref_os, reference[0], xd, yd, sp)
+            except Exception as e:  # noqa: BLE001
+                print(f"{label} {name}: no reference flux ({e})")
+        med_diff = float(np.nanmedian(r["flux"])) if np.any(np.isfinite(r["flux"])) else np.nan
+        info["ra"], info["dec"] = ra, dec
+        info["reference_flux"] = ref_flux
+        info["median_difference_flux"] = med_diff
+        info["median_flux"] = ref_flux + med_diff
         np.savetxt(f"{out}/{name}.phot", np.column_stack([t_days * 1440.0, r["flux"], r["err_flux"], r["chi2"], mjd]),
                    fmt="%12.4f %14.5f %12.5f %12.4f %16.8f",
-                   header=f"{label} {name}: reference position {x:.3f} {y:.3f}, detector {origin[0] + x:.3f} {origin[1] + y:.3f}\n"
+                   header=f"{label} {name}: reference position {x:.3f} {y:.3f}, detector {origin[0] + x:.3f} {origin[1] + y:.3f}, "
+                          f"RA {ra:.6f} Dec {dec:.6f}\n"
+                          f"median flux {info['median_flux']:.2f} (reference {ref_flux:.2f} + median difference {med_diff:.2f})\n"
                           f"class {info['class']}, period {info['period'] * 24:.5f} h\n"
                           f"t(min)  flux  err_flux  chi2  mjd_mid(UTC)")
         if info["class"] != "weak":
+            cut, ext = (variability.reference_cutout(ref_os, reference[0], xd, yd, p["cutout_half_width"])
+                        if ref_os is not None else (None, None))
+            lines = [f"{label} {name}",
+                     f"detector x, y  {xd:9.2f} {yd:9.2f}",
+                     f"RA   {ra:12.6f} deg" if np.isfinite(ra) else "RA   (no WCS)",
+                     f"Dec  {dec:12.6f} deg" if np.isfinite(dec) else "Dec  (no WCS)"]
+            if np.isfinite(ra):
+                from astropy.coordinates import SkyCoord
+                import astropy.units as u
+                sc = SkyCoord(ra * u.deg, dec * u.deg)
+                lines.append(f"     {sc.ra.to_string(u.hour, sep=':', precision=2)} "
+                             f"{sc.dec.to_string(u.deg, sep=':', precision=1, alwayssign=True)}")
+            lines += ["",
+                      f"median flux        {info['median_flux']:10.1f}",
+                      f"  reference flux   {ref_flux:10.1f}",
+                      f"  median diff flux {med_diff:10.1f}",
+                      f"amplitude (5-95%)  {info['amplitude']:10.1f}",
+                      "",
+                      f"class  {info['class']}",
+                      f"significance {float(c['significance']):.1f} ({c['channel']})",
+                      f"error scale  {info.get('error_scale', 1.0):.2f}"]
             variability.plot_candidate(f"{out}/{name}.png", t_days * 24.0, r["flux"], r["err_flux"], info,
-                                       title=f"{label} {name} at detector ({origin[0] + x:.1f}, {origin[1] + y:.1f})")
+                                       title=f"{label} {name} at detector ({xd:.1f}, {yd:.1f})",
+                                       cutout=cut, extent=ext, position=(xd, yd), lines=lines)
         rows.append(dict(section=label, name=name, x_ref=x, y_ref=y, x_det=origin[0] + x, y_det=origin[1] + y,
                          x_map=float(c["x"]), y_map=float(c["y"]), position_refined=bool(r["refined"]),
                          significance=float(c["significance"]), channel=str(c["channel"]),
                          sig_lag=float(c["sig_lag"]), sig_chi2=float(c["sig_chi2"]), z_lag_map=float(c["z_lag"]),
                          chi2nu_map=float(c["chi2nu_map"]), period_hours=info["period"] * 24.0,
                          **{k: v for k, v in info.items() if k != "period"}))
+    del ref_os
     if not rows:
         return None
     t = Table(rows=rows)

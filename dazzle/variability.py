@@ -68,6 +68,7 @@ DEFAULTS = dict(
     variable_z_lag=10.0,        # class 'variable': light-curve lag-1 statistic above this (in real data, residual
                                 #   correlated noise reaches 5-7), or chi2nu > 2 with 3 outlying epochs
     periodic_z_lag=3.0,         # class 'periodic' also needs z_lag above this, or a light curve with dips
+    cutout_half_width=20.0,     # plots: cutout of the oversampled reference, native pixels each side of the star
     min_points_fraction=0.5,    # fewer valid epochs than this fraction of the images: 'too few points'
     chi2_log=True,              # brightness normalisation of chi^2 in log10 where the typical chi2nu is above
                                 #   2-4 (bright stars: their scatter in chi^2 is multiplicative)
@@ -668,7 +669,8 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     span = t[-1] - t[0]
     # uncertainties too small (e.g. PSF and flat-field residuals of bright stars) are scaled up to the
     # point-to-point scatter, which slow variability hardly affects
-    dd = np.diff(f) / np.sqrt(e[1:] ** 2 + e[:-1] ** 2)
+    # (second differences, which a smooth variation hardly changes)
+    dd = (f[1:-1] - 0.5 * (f[:-2] + f[2:])) / np.sqrt(e[1:-1] ** 2 + 0.25 * (e[:-2] ** 2 + e[2:] ** 2))
     scale = float(max(1.0, 1.4826 * np.median(np.abs(dd - np.median(dd))))) if len(dd) > 10 else 1.0
     e = e * scale
     out["error_scale"] = scale
@@ -738,9 +740,72 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     return out
 
 
+def reference_cutout(oversampled: np.ndarray, section, x_det: float, y_det: float, half_width: float = 20.0):
+    """
+    Cutout of a section's oversampled image (indexed [x, y]) around detector position (x_det, y_det),
+    half_width native pixels each way. Returns (stamp [x, y], extent (x0, x1, y0, y1) in detector pixels for
+    imshow of stamp.T) or (None, None) if the position is off the image. Parts off the image are NaN.
+    """
+    os_ = section.oversample
+    ci, cj = section.detector_to_sample(x_det, y_det)
+    h = int(round(half_width * os_))
+    i0, j0 = int(round(float(ci))) - h, int(round(float(cj))) - h
+    nx, ny = oversampled.shape
+    if i0 + 2 * h < 0 or j0 + 2 * h < 0 or i0 >= nx or j0 >= ny:
+        return None, None
+    stamp = np.full((2 * h + 1, 2 * h + 1), np.nan, dtype=np.float32)
+    a0, a1 = max(0, i0), min(nx, i0 + 2 * h + 1)
+    b0, b1 = max(0, j0), min(ny, j0 + 2 * h + 1)
+    stamp[a0 - i0:a1 - i0, b0 - j0:b1 - j0] = oversampled[a0:a1, b0:b1]
+    xs0, ys0 = section.sample_to_detector(i0, j0)
+    xs1, ys1 = section.sample_to_detector(i0 + 2 * h, j0 + 2 * h)
+    d = 0.5 / os_
+    return stamp, (float(xs0) - d, float(xs1) + d, float(ys0) - d, float(ys1) + d)
+
+
+def reference_star_flux(oversampled: np.ndarray, section, x_det: float, y_det: float, star_psf,
+                        radius: float = 3.0) -> float:
+    """
+    Flux of the star at detector (x_det, y_det) in the oversampled reference image: a linear fit of the
+    ePSF (photometry.StarPSF for the star) plus a constant background to the samples within radius native
+    pixels, with one 5-sigma clipping of the residuals (neighbours, artefacts). NaN if not possible.
+    """
+    if star_psf is None:
+        return np.nan
+    os_ = section.oversample
+    ci, cj = section.detector_to_sample(x_det, y_det)
+    h = int(np.ceil(radius * os_))
+    i0, j0 = int(round(float(ci))) - h, int(round(float(cj))) - h
+    nx, ny = oversampled.shape
+    if i0 < 0 or j0 < 0 or i0 + 2 * h + 1 > nx or j0 + 2 * h + 1 > ny:
+        return np.nan
+    d = oversampled[i0:i0 + 2 * h + 1, j0:j0 + 2 * h + 1].astype(np.float64)
+    xs, _ = section.sample_to_detector(np.arange(i0, i0 + 2 * h + 1), 0)
+    _, ys = section.sample_to_detector(0, np.arange(j0, j0 + 2 * h + 1))
+    dx, dy = xs - x_det, ys - y_det
+    psf = star_psf.stamps(dx[None, :], dy[None, :])[0]
+    use = (dx[:, None] ** 2 + dy[None, :] ** 2 <= radius ** 2) & np.isfinite(d)
+    flux = np.nan
+    for _ in range(2):
+        if use.sum() < 10:
+            return np.nan
+        A = np.column_stack([psf[use], np.ones(use.sum())])
+        (flux, bkg), *_ = np.linalg.lstsq(A, d[use], rcond=None)
+        res = d - (flux * psf + bkg)
+        r = res[use]
+        sc = 1.4826 * np.median(np.abs(r - np.median(r)))
+        use &= np.abs(res) <= 5.0 * max(sc, 1e-30)
+    return float(flux)
+
+
 def plot_candidate(f_name: str, t_hours: np.ndarray, flux: np.ndarray, err: np.ndarray, info: dict,
-                   title: str = "") -> None:
-    """Light curve, light curve folded on the Lomb-Scargle period and on twice it, and the periodogram."""
+                   title: str = "", cutout: np.ndarray = None, extent: tuple = None, position: tuple = None,
+                   lines: list = None) -> None:
+    """
+    Light curve, light curve folded on the Lomb-Scargle period and on twice it, and the periodogram;
+    with cutout (oversampled reference, indexed [x, y]; extent in detector pixels; position of the star
+    marked) and text lines (e.g. coordinates and fluxes) in a third column if given.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -748,7 +813,16 @@ def plot_candidate(f_name: str, t_hours: np.ndarray, flux: np.ndarray, err: np.n
 
     ok = np.isfinite(flux) & np.isfinite(err)
     t, f, e = t_hours[ok], flux[ok], err[ok]
-    fig, ax = plt.subplots(2, 2, figsize=(12, 7))
+    extra = cutout is not None or bool(lines)
+    if extra:
+        fig = plt.figure(figsize=(17, 7))
+        gs = fig.add_gridspec(2, 3, width_ratios=[1, 1, 0.9])
+        ax = np.array([[fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])],
+                       [fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])]])
+        ax_im = fig.add_subplot(gs[0, 2])
+        ax_tx = fig.add_subplot(gs[1, 2])
+    else:
+        fig, ax = plt.subplots(2, 2, figsize=(12, 7))
     ax[0, 0].errorbar(t, f, e, fmt=".", ms=3, elinewidth=0.5, c="k")
     ax[0, 0].set_xlabel("time (hours)")
     ax[0, 0].set_ylabel("difference flux")
@@ -775,6 +849,26 @@ def plot_candidate(f_name: str, t_hours: np.ndarray, flux: np.ndarray, err: np.n
     fig.suptitle(f"{info.get('class', '')}:  {per} {P:.3f} h, FAP = {info.get('fap', np.nan):.1e}, "
                  f"chi2nu = {info.get('chi2nu', np.nan):.1f}, z_lag = {info.get('z_lag', np.nan):.1f}, "
                  f"dither r2 = {info.get('dither_r2', np.nan):.2f}", fontsize=10)
+    if extra:
+        if cutout is not None and np.any(np.isfinite(cutout)):
+            v = cutout[np.isfinite(cutout)]
+            lo, hi = np.percentile(v, [1.0, 99.7])
+            sky = np.median(v)
+            soft = max(3.0 * 1.4826 * np.median(np.abs(v - sky)), 1e-30)
+            img = np.arcsinh((np.clip(cutout, lo, hi) - sky) / soft)
+            ax_im.imshow(img.T, origin="lower", extent=extent, cmap="gray_r", interpolation="nearest")
+            if position is not None:
+                ax_im.plot(*position, "+", c="r", ms=18, mew=0.8)
+                ax_im.add_patch(plt.Circle(position, 3.0, fill=False, ec="r", lw=0.8))
+            ax_im.set_xlabel("detector x")
+            ax_im.set_ylabel("detector y")
+            ax_im.set_title("oversampled reference", fontsize=9)
+        else:
+            ax_im.set_axis_off()
+        ax_tx.set_axis_off()
+        if lines:
+            ax_tx.text(0.02, 0.98, "\n".join(lines), va="top", ha="left", family="monospace", fontsize=10,
+                       transform=ax_tx.transAxes)
     fig.tight_layout()
     fig.savefig(f_name, dpi=90)
     plt.close(fig)

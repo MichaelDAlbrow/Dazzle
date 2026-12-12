@@ -179,7 +179,9 @@ Use the ePSF (`"psf_file"`); options go in a `"variables"` block, e.g. `"variabl
 Output, in `<output_dir>`: `variables.fits` (all candidates with positions, RA/Dec, significances, periods,
 classes, sorted by significance) and `variables.png`; per section, `variables/var_maps.fits` (significance maps),
 `candidates.fits`, and a light curve (`var_NNNN.phot`: time in minutes, flux, error, chi2, MJD) and plot for each
-candidate. Times come from the image MJDs. On a simulation (160 epochs, 15-minute cadence), 49 of 51 injected
+candidate. The plot also shows a cutout of the oversampled reference around the star (`cutout_half_width`, 20
+native pixels), its RA and Dec, and its median flux: the PSF-fitted flux of the star in the oversampled
+reference plus the median difference flux (also in the tables: `ra`, `dec`, `reference_flux`, `median_flux`). Times come from the image MJDs. On a simulation (160 epochs, 15-minute cadence), 49 of 51 injected
 variables were found (all sinusoidal and microlensing, 15/16 eclipsing, 14/15 stochastic); periods were right
 for most, but eclipsing binaries with equal eclipses keep half their period, periodic classification needs at
 least 2.5 cycles, and long microlensing events are classed `variable`.

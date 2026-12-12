@@ -69,25 +69,25 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
     kernel = variability.psf_kernel(psf_file, origin[0] + nx / 2, origin[1] + ny / 2, int(p["kernel_radius"]))
     maps = variability.variability_maps(images, kernel, clip=p["clip"], chi2_clip=p["chi2_clip"],
                                         xrange=ranges[0], yrange=ranges[1], verbose=False)
-    if reference is not None:
+    if reference is not None and str(p.get("brightness", "")).lower() == "reference":
         try:
             ref_os = epsf.load_oversampled(reference[0])
             maps["ref_flux"] = variability.reference_flux(ref_os, reference[1], kernel, maps, ranges[0][0], ranges[1][0])
             del ref_os
-            # the residuals around saturated stars must not set the normal level of variability
-            if zones:
-                xs = np.arange(maps["chi2nu"].shape[0]) - maps["dx_max"] + origin[0]
-                ys = np.arange(maps["chi2nu"].shape[1]) - maps["dy_max"] + origin[1]
-                sm = np.ones(maps["chi2nu"].shape, dtype=bool)
-                for zx, zy, _, zr in zones:
-                    ix = np.abs(xs - zx) <= zr
-                    iy = np.abs(ys - zy) <= zr
-                    if ix.any() and iy.any():
-                        sub = (xs[ix, None] - zx) ** 2 + (ys[None, iy] - zy) ** 2 <= zr ** 2
-                        sm[np.ix_(ix, iy)] &= ~sub
-                maps["stats_mask"] = sm
         except Exception as e:  # noqa: BLE001
             print(f"{label}: no reference brightness ({e}); significance not normalised by brightness")
+    # the residuals around saturated stars must not set the normal level of variability
+    if zones:
+        xs = np.arange(maps["chi2nu"].shape[0]) - maps["dx_max"] + origin[0]
+        ys = np.arange(maps["chi2nu"].shape[1]) - maps["dy_max"] + origin[1]
+        sm = np.ones(maps["chi2nu"].shape, dtype=bool)
+        for zx, zy, _, zr in zones:
+            ix = np.abs(xs - zx) <= zr
+            iy = np.abs(ys - zy) <= zr
+            if ix.any() and iy.any():
+                sub = (xs[ix, None] - zx) ** 2 + (ys[None, iy] - zy) ** 2 <= zr ** 2
+                sm[np.ix_(ix, iy)] &= ~sub
+        maps["stats_mask"] = sm
     S, valid, _, s_lag, s_chi = variability.significance_map(maps, p)
     hdr = {"DXMAX": (maps["dx_max"], "reference x = map x - DXMAX"), "DYMAX": (maps["dy_max"], "reference y = map y - DYMAX"),
            "SECX0": (int(origin[0]), "detector x of the section origin"), "SECY0": (int(origin[1]), "detector y of the section origin")}
@@ -95,7 +95,8 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
                         supplementary_data={"SIG_LAG": s_lag.astype(np.float32), "SIG_CHI2": s_chi.astype(np.float32),
                                             "CHI2NU": maps["chi2nu"].astype(np.float32), "ZLAG": maps["z_lag"].astype(np.float32),
                                             "MEAN": maps["mean"].astype(np.float32), "NEPOCH": maps["n"].astype(np.int16),
-                                            **({"REFFLUX": maps["ref_flux"].astype(np.float32)} if "ref_flux" in maps else {})})
+                                            **({"REFFLUX": maps["ref_flux"].astype(np.float32)} if "ref_flux" in maps else {}),
+                                            **({"BRIGHT": maps["bright"].astype(np.float32)} if "bright" in maps else {})})
 
     # 2. candidates
     cands = variability.find_candidates(maps, p)

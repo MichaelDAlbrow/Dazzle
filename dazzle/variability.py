@@ -45,7 +45,9 @@ DEFAULTS = dict(
     min_epoch_fraction=0.8,     # ignore pixels covered by fewer than this fraction of the epochs
     border=5,                   # ... and pixels this close to the edge of the stack
     max_candidates=500,         # per section (the most significant)
-    brightness_normalise=True,  # measure the significance against pixels of similar reference brightness
+    brightness="errors",        # measure the significance against stars of similar brightness, estimated from
+                                #   "errors" (the source noise in the uncertainties of the difference images),
+                                #   or "reference" (the oversampled reference image); "none" to turn off
     min_period_cadences=4.0,    # periodic: the period must be at least this many median cadences
     max_common_period=0.02,     # periodic: a period shared (within 0.5%) by more than this fraction of all the
                                 #   periodic candidates of a run (and at least 5) is a systematic: 'common period'
@@ -290,15 +292,43 @@ def _binned_scale(z: np.ndarray, snr: np.ndarray, valid: np.ndarray, sample: np.
     return np.where(valid, (z - m_x) / s_x, 0.0)
 
 
+def brightness_from_errors(maps: dict) -> np.ndarray:
+    """
+    Brightness of each pixel from the uncertainties of the PSF-filtered difference images: their variance
+    (1 / s_mean**2) above its smooth background, relative to that background. The source noise in the input
+    uncertainties makes this grow in proportion to the flux of bright stars. Unlike the reference image it
+    is not affected by artefacts of the reference model at saturated stars.
+    """
+    s = maps["s_mean"]
+    with np.errstate(divide="ignore"):
+        v = np.where(s > 0, 1.0 / np.where(s > 0, s, 1.0) ** 2, np.nan)
+    fill = np.nanmedian(v)
+    v = np.where(np.isfinite(v), v, fill)
+    bkg = _background(v)
+    return (v - bkg) / max(float(np.median(bkg)), 1e-300)
+
+
+def _brightness(maps: dict, p: dict):
+    """The brightness proxy for normalising the significances (see DEFAULTS["brightness"]), or None."""
+    mode = str(p.get("brightness", "errors")).lower()
+    if mode in ("none", "false", "off") or p.get("brightness_normalise", True) is False:
+        return None
+    if mode == "reference":
+        return maps["ref_flux"] * maps["s_mean"] if maps.get("ref_flux") is not None else None
+    if "bright" not in maps:
+        maps["bright"] = brightness_from_errors(maps)
+    return maps["bright"]
+
+
 def significance_map(maps: dict, params: dict = None) -> tuple:
     """
     (significance, valid, channels, s_lag, s_chi): the larger of the two detection statistics (lag-1 and
     chi^2), each in units of its own robust scatter over the valid region, and which of them is larger
     (0 = lag-1, 1 = chi^2).
 
-    If maps has "ref_flux" (PSF-filtered reference flux, see reference_flux), the median and scatter of each
-    statistic are measured as functions of the reference signal-to-noise ratio, i.e. against stars of
-    similar brightness. Then bright stars, whose difference-image residuals exceed their uncertainties
+    Unless params["brightness"] is "none", the median and scatter of each statistic are measured as functions
+    of brightness (from the uncertainties, or from the reference flux), i.e. against stars of similar
+    brightness. Then bright stars, whose difference-image residuals exceed their uncertainties
     (PSF and flat-field errors, sub-pixel structure), are not all detected.
     """
     p = {**DEFAULTS, **(params or {})}
@@ -307,15 +337,14 @@ def significance_map(maps: dict, params: dict = None) -> tuple:
     edge = np.zeros_like(valid)
     edge[b:-b, b:-b] = True
     valid &= edge
-    if maps.get("ref_flux") is not None and p.get("brightness_normalise", True):
+    snr = _brightness(maps, p)
+    if snr is not None:
         # normal level and scatter of each statistic as functions of brightness, outside saturated-star zones
         size = 2 * int(p["min_separation"]) + 1
-        snr = maps["ref_flux"] * maps["s_mean"]
         use = valid if maps.get("stats_mask") is None else valid & maps["stats_mask"]
-        # sample: the centres of the stars of the reference image (and, on the sky, its noise peaks), where
-        # the statistics are not biased upwards as at their own maxima
-        rf = maps["ref_flux"]
-        sample = use & (maximum_filter(rf, size=size) == rf)
+        # sample: the centres of stars (and, on the sky, noise peaks), where the statistics are not biased
+        # upwards as at their own maxima
+        sample = use & (maximum_filter(snr, size=size) == snr)
         s_lag = _binned_scale(maps["z_lag"], snr, valid, sample, quadratic=False)
         s_chi = _binned_scale(maps["chi2nu"], snr, valid, sample)
     else:
@@ -331,7 +360,7 @@ def find_candidates(maps: dict, params: dict = None) -> Table:
     p = {**DEFAULTS, **(params or {})}
     S, valid, channel, s_lag, s_chi = significance_map(maps, p)
     size = 2 * int(p["min_separation"]) + 1
-    if maps.get("ref_flux") is not None and p.get("brightness_normalise", True):
+    if _brightness(maps, p) is not None:
         # normalised by brightness, the significance is nearly flat across a star, so its maxima do not mark
         # the star: take the maxima of the statistics themselves (star centres) that are significant
         S = np.where(valid, S, -np.inf)

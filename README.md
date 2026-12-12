@@ -148,9 +148,10 @@ period), amplitude, skewness, and a class: `periodic`, `single event (brightenin
 
 On real data the difference-image residuals of bright stars exceed their uncertainties (PSF, flat-field and
 sub-pixel errors), so every bright star would have a large chi-squared. The significances are therefore measured
-against stars of similar brightness: the median and scatter of each statistic at the centres of the reference
-image's stars are found as functions of their brightness (signal-to-noise ratio), and a candidate must stand out
-from those (`"brightness_normalise": false` turns this off). The lag-1 statistic is the autocorrelation of the
+against stars of similar brightness: the median and scatter of each statistic at the centres of stars are found
+as functions of their brightness, and a candidate must stand out from those. Brightness is estimated from the
+source noise in the uncertainties of the difference images (`"brightness": "errors"`, the default), or from the
+oversampled reference (`"reference"`, which can be corrupted near saturated stars); `"none"` turns this off. The lag-1 statistic is the autocorrelation of the
 deviations, which does not grow with underestimated errors, and the clipping limits scale with each pixel's own
 scatter. Periodic candidates are also checked against the dither pattern (class `artefact?`), periods shorter than
 `min_period_cadences` (4) cadences are not searched, and periods shared by many candidates are classed

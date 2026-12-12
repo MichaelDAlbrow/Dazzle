@@ -127,6 +127,21 @@ faster. On simulations with a strongly varying PSF in a crowded field, the ePSF 
 the peak (rms within 3 pixels), and its contribution to star-to-star flux errors is about 0.4%
 (`benchmarks/check_epsf.py`, `benchmarks/epsf_photometry.py`).
 
+# Stitching the sections
+
+`tests/stitch_oversampled.py` puts the oversampled images of all the sections into one image of the detector,
+with a TAN-SIP WCS fitted to that of the first input image:
+
+```bash
+python ~/Packages/Dazzle/tests/stitch_oversampled.py config.json --bin 10      # native pixels (~67 MB)
+python ~/Packages/Dazzle/tests/stitch_oversampled.py config.json --region 1500 2000 2000 2500
+```
+
+`--bin B` averages B x B samples; `--region X0 X1 Y0 Y1` (detector pixels) cuts out a region. At full resolution
+the whole detector is 6.7 GB (written through a memory map). The gaps of a few pixels between sections, which
+each lose the range of the dither offsets at their edges, are NaN. Output: `<output_dir>/oversampled_stitched.fits`
+or `--output`.
+
 # Variable stars
 
 `tests/find_variables.py` searches the difference images of a `test_difference_images.py` run for variable

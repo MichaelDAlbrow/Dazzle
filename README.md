@@ -168,7 +168,9 @@ as functions of their brightness, and a candidate must stand out from those. Bri
 source noise in the uncertainties of the difference images (`"brightness": "errors"`, the default), or from the
 oversampled reference (`"reference"`, which can be corrupted near saturated stars); `"none"` turns this off. The lag-1 statistic is the autocorrelation of the
 deviations, which does not grow with underestimated errors, and the clipping limits scale with each pixel's own
-scatter. Periodic candidates are also checked against the dither pattern (class `artefact?`), periods shorter than
+scatter. Light-curve uncertainties smaller than the point-to-point scatter are scaled up to it before classification, so
+the classes are relative to the real noise. Periodic candidates are also checked against the dither pattern
+(class `artefact?`), periods shorter than
 `min_period_cadences` (4) cadences are not searched, and periods shared by many candidates are classed
 `common period`.
 

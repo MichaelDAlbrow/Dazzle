@@ -64,7 +64,13 @@ DEFAULTS = dict(
     artefact_r2=0.5,            # artefact: more than this fraction of the variance follows the dither phase
     saturation_coverage=0.9,    # saturated cores: pixels covered by fewer than this fraction of the images
     saturation_radius=8.0,      # candidates within saturation_radius + saturation_scale * sqrt(core area)
-    saturation_scale=3.0,       #   pixels of a saturated core are flagged 'near saturated star'
+    saturation_scale=1.5,       #   pixels of a saturated core are flagged 'near saturated star'
+    variable_z_lag=10.0,        # class 'variable': light-curve lag-1 statistic above this (in real data, residual
+                                #   correlated noise reaches 5-7), or chi2nu > 2 with 3 outlying epochs
+    periodic_z_lag=3.0,         # class 'periodic' also needs z_lag above this, or a light curve with dips
+    min_points_fraction=0.5,    # fewer valid epochs than this fraction of the images: 'too few points'
+    chi2_log=True,              # brightness normalisation of chi^2 in log10 where the typical chi2nu is above
+                                #   2-4 (bright stars: their scatter in chi^2 is multiplicative)
 )
 
 
@@ -253,7 +259,7 @@ def _robust_scale(z: np.ndarray, valid: np.ndarray) -> np.ndarray:
 
 
 def _binned_scale(z: np.ndarray, snr: np.ndarray, valid: np.ndarray, sample: np.ndarray, window: int = 25,
-                  quadratic: bool = True) -> np.ndarray:
+                  quadratic: bool = True, return_median: bool = False):
     """
     (z - median) / robust scatter, both functions of the brightness (reference signal-to-noise ratio snr).
     They are measured on the sample pixels (the centres of stars, and noise peaks on the sky) as
@@ -264,8 +270,10 @@ def _binned_scale(z: np.ndarray, snr: np.ndarray, valid: np.ndarray, sample: np.
     from numpy.lib.stride_tricks import sliding_window_view
     zv, sv = z[sample], snr[sample]
     n = zv.size
+    window = int(max(window, n // 40))
     if n < 3 * window:
-        return _robust_scale(z, valid)
+        r = _robust_scale(z, valid)
+        return (r, np.full(z.shape, np.median(z[valid]))) if return_median else r
     order = np.argsort(sv)
     zv, sv = zv[order], sv[order]
     x = np.arcsinh(snr / 2.0)
@@ -289,7 +297,8 @@ def _binned_scale(z: np.ndarray, snr: np.ndarray, valid: np.ndarray, sample: np.
         ratio = (np.maximum(snr, 0) / max(snc[-1], 1e-300)) ** 2
         m_x = np.where(beyond, m0 + max(med[-1] - m0, 0.0) * ratio, m_x)
         s_x = np.where(beyond, s0 + max(sc[-1] - s0, 0.0) * ratio, s_x)
-    return np.where(valid, (z - m_x) / s_x, 0.0)
+    r = np.where(valid, (z - m_x) / s_x, 0.0)
+    return (r, m_x) if return_median else r
 
 
 def brightness_from_errors(maps: dict) -> np.ndarray:
@@ -342,11 +351,19 @@ def significance_map(maps: dict, params: dict = None) -> tuple:
         # normal level and scatter of each statistic as functions of brightness, outside saturated-star zones
         size = 2 * int(p["min_separation"]) + 1
         use = valid if maps.get("stats_mask") is None else valid & maps["stats_mask"]
+        if use.sum() < 0.5 * valid.sum():
+            use = valid   # (most of the section near saturated stars: keep them all)
         # sample: the centres of stars (and, on the sky, noise peaks), where the statistics are not biased
         # upwards as at their own maxima
         sample = use & (maximum_filter(snr, size=size) == snr)
         s_lag = _binned_scale(maps["z_lag"], snr, valid, sample, quadratic=False)
-        s_chi = _binned_scale(maps["chi2nu"], snr, valid, sample)
+        s_chi, m_chi = _binned_scale(maps["chi2nu"], snr, valid, sample, return_median=True)
+        if p["chi2_log"]:
+            # where the typical chi^2 is well above 1 (bright stars), its scatter among stars is multiplicative:
+            # measure it in log10 there (blended from typical chi2nu 2 to 4)
+            s_log = _binned_scale(np.log10(np.maximum(maps["chi2nu"], 0.1)), snr, valid, sample, quadratic=False)
+            w = np.clip((m_chi - 2.0) / 2.0, 0.0, 1.0)
+            s_chi = (1.0 - w) * s_chi + w * s_log
     else:
         s_lag = _robust_scale(maps["z_lag"], valid)
         s_chi = _robust_scale(maps["chi2nu"], valid)
@@ -381,8 +398,15 @@ def find_candidates(maps: dict, params: dict = None) -> Table:
                 continue
             keep.append(k)
             taken[max(0, x - r):x + r + 1, max(0, y - r):y + r + 1] = True
+        # at the star: the maximum of chi^2 (raised by any variability) within min_separation
         peaks = np.zeros_like(valid)
-        peaks[xi[keep], yi[keep]] = True
+        C = np.where(valid, maps["chi2nu"], -np.inf)
+        for k in keep:
+            x, y = xi[k], yi[k]
+            x0, y0 = max(0, x - r), max(0, y - r)
+            box = C[x0:x + r + 1, y0:y + r + 1]
+            bx, by = np.unravel_index(np.argmax(box), box.shape)
+            peaks[x0 + bx, y0 + by] = True
     else:
         peaks = valid & (S >= p["threshold"]) & (maximum_filter(S, size=size, mode="constant") == S)
     xi, yi = np.nonzero(peaks)
@@ -609,7 +633,10 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
 
     Isolated positive single-epoch outliers (cosmic rays: see isolated_outliers) are excluded first.
 
-    Returns: n, n_spikes, mean, chi2nu, amplitude (5-95 percentile), z_lag (lag-1 statistic of the light curve),
+    Uncertainties smaller than the point-to-point scatter of the light curve are scaled up to it
+    (error_scale), so the statistics and classes are relative to the real noise.
+
+    Returns: n, n_spikes, error_scale, mean, chi2nu, amplitude (5-95 percentile), z_lag (lag-1 statistic of the light curve),
     period (days), ls_power, fap, dither_r2, single (bool), single_sign, single_start, single_end, class.
     Classes: 'periodic', 'single event (brightening)', 'single event (dimming)', 'variable', 'excess scatter'
     (chi^2 above 2 but neither correlated in time nor with outlying epochs), 'weak', 'artefact?'.
@@ -630,7 +657,7 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     out = dict(n=int(ok.sum()), n_spikes=int(spikes.sum()), n_outlying=0, mean=np.nan, coherence_amplitude=np.nan,
                coherence_phase=np.nan, skewness=np.nan, shape="", period_doubled=False, chi2nu=np.nan, amplitude=np.nan, z_lag=np.nan, period=np.nan,
                ls_power=np.nan, fap=np.nan, dither_r2=np.nan, dither_group_r2=np.nan, dither_group_chance=np.nan,
-               single=False, single_sign=0, single_start=np.nan,
+               single=False, single_sign=0, single_start=np.nan, error_scale=1.0,
                single_end=np.nan, **{"class": "weak"})
     if ok.sum() < 20:
         out["class"] = "too few points"
@@ -639,6 +666,12 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     order = np.argsort(t)
     t, f, e = t[order], f[order], e[order]
     span = t[-1] - t[0]
+    # uncertainties too small (e.g. PSF and flat-field residuals of bright stars) are scaled up to the
+    # point-to-point scatter, which slow variability hardly affects
+    dd = np.diff(f) / np.sqrt(e[1:] ** 2 + e[:-1] ** 2)
+    scale = float(max(1.0, 1.4826 * np.median(np.abs(dd - np.median(dd))))) if len(dd) > 10 else 1.0
+    e = e * scale
+    out["error_scale"] = scale
     wm = np.average(f, weights=1 / e ** 2)
     d = (f - wm) / e
     rs = 1.4826 * np.median(np.abs(d - np.median(d)))          # robust scatter of the deviations
@@ -667,8 +700,13 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     if phase_x is not None and phase_y is not None:
         out["dither_r2"] = _dither_r2(f, e, np.asarray(phase_x)[ok][order], np.asarray(phase_y)[ok][order])
     if dither_x is not None and dither_y is not None:
-        out["dither_group_r2"], out["dither_group_chance"] = _dither_group_r2(
-            f, e, np.asarray(dither_x)[ok][order], np.asarray(dither_y)[ok][order])
+        # repeated positions: exactly (to 0.02 pixel), or the same pointing of the dither pattern (0.5 pixel)
+        best = (np.nan, np.nan)
+        for res in (0.02, 0.5):
+            r2, ch = _dither_group_r2(f, e, np.asarray(dither_x)[ok][order], np.asarray(dither_y)[ok][order], res)
+            if np.isfinite(r2) and (not np.isfinite(best[0]) or r2 - 3 * ch > best[0] - 3 * best[1]):
+                best = (r2, ch)
+        out["dither_group_r2"], out["dither_group_chance"] = best
     single, sign, t1, t2, _, _ = _single_event(t, f, e, span)
     out.update(single=single, single_sign=sign, single_start=t1, single_end=t2)
 
@@ -677,14 +715,16 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
         cls = "artefact?"
     elif np.isfinite(dg) and dg > p["dither_group_r2"] and dg > 3.0 * dc:
         cls = "artefact?"
-    elif out["fap"] < p["fap_max"] and out["period"] * p["min_cycles"] < span and not single:
+    elif (out["fap"] < p["fap_max"] and out["period"] * p["min_cycles"] < span and not single
+          and (out["z_lag"] > p["periodic_z_lag"] or out["shape"] == "dips")):
+        # (a well-sampled periodic signal is correlated from epoch to epoch; eclipses may be too short to be)
         cls = "periodic"
         if _double_period_better(t, f, e, out["period"]):
             out["period"] *= 2.0          # e.g. an eclipsing binary with unequal eclipses
             out["period_doubled"] = True
     elif single:
         cls = "single event (brightening)" if sign > 0 else "single event (dimming)"
-    elif out["z_lag"] > 5.0 or (out["chi2nu"] > 2.0 and n_out >= 3):
+    elif out["z_lag"] > p["variable_z_lag"] or (out["chi2nu"] > 2.0 and n_out >= 3):
         # variability that is correlated in time, or several strongly outlying epochs (e.g. eclipses
         # sampled by single points)
         cls = "variable"

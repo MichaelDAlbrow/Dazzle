@@ -81,7 +81,8 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
         xs = np.arange(maps["chi2nu"].shape[0]) - maps["dx_max"] + origin[0]
         ys = np.arange(maps["chi2nu"].shape[1]) - maps["dy_max"] + origin[1]
         sm = np.ones(maps["chi2nu"].shape, dtype=bool)
-        for zx, zy, _, zr in zones:
+        for zx, zy, za, _ in zones:
+            zr = np.sqrt(za / np.pi) + 4.0   # the core and its immediate surroundings
             ix = np.abs(xs - zx) <= zr
             iy = np.abs(ys - zy) <= zr
             if ix.any() and iy.any():
@@ -131,6 +132,8 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
         x, y = (float(v) for v in r["position"])
         info = variability.characterise(t_days, r["flux"], r["err_flux"], (x + dx) % 1.0, (y + dy) % 1.0, p,
                                         dither_x=dx, dither_y=dy)
+        if info["n"] < p["min_points_fraction"] * len(images) and info["class"] != "too few points":
+            info["class"] = "too few points"
         d_sat, a_sat = variability.saturation_distance(origin[0] + x, origin[1] + y, zones)
         info["near_saturated"] = bool(d_sat <= 0)
         info["saturation_distance"] = d_sat
@@ -237,7 +240,7 @@ if __name__ == "__main__":
         lp = np.log(np.asarray(t["period_hours"], dtype=float))
         for k in np.nonzero(per)[0]:
             n_same = np.sum(per & (np.abs(lp - lp[k]) < 0.005))
-            if n_same >= max(5, p["max_common_period"] * per.sum()):
+            if n_same >= max(3, p["max_common_period"] * per.sum()):
                 t["common_period"][k] = True
         t["class"] = t["class"].astype("U32")
         t["class"][t["common_period"]] = "common period"

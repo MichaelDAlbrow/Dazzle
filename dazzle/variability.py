@@ -62,9 +62,10 @@ DEFAULTS = dict(
     min_cycles=2.5,             # ... and at least this many cycles within the time span (red noise, e.g.
                                 #     stochastic variables, gives spuriously small FAPs at long periods)
     artefact_r2=0.5,            # artefact: more than this fraction of the variance follows the dither phase
-    saturation_coverage=0.9,    # saturated cores: pixels covered by fewer than this fraction of the images
+    saturation_coverage=0.5,    # saturated cores: pixels covered by fewer than this fraction of the images
     saturation_radius=8.0,      # candidates within saturation_radius + saturation_scale * sqrt(core area)
-    saturation_scale=1.5,       #   pixels of a saturated core are flagged 'near saturated star'
+    saturation_scale=1.5,
+    saturation_min_area=4,      # saturated cores: low-coverage regions of at least this many pixels       #   pixels of a saturated core are flagged 'near saturated star'
     variable_z_lag=10.0,        # class 'variable': light-curve lag-1 statistic above this (in real data, residual
                                 #   correlated noise reaches 5-7), or chi2nu > 2 with 3 outlying epochs
     periodic_z_lag=3.0,         # class 'periodic' also needs z_lag above this, or a light curve with dips
@@ -433,9 +434,13 @@ def saturated_zones(coverage: np.ndarray, xrange0: int, yrange0: int, params: di
         return []
     idx = np.arange(1, n + 1)
     areas = np.bincount(lab.ravel(), minlength=n + 1)[1:]
-    cms = center_of_mass(low, lab, idx)
+    # (small regions are bad pixels and flagged cosmic rays, not saturated stars)
+    big = areas >= p["saturation_min_area"]
+    if not np.any(big):
+        return []
+    cms = center_of_mass(low, lab, idx[big])
     return [(cx + xrange0, cy + yrange0, int(a), p["saturation_radius"] + p["saturation_scale"] * np.sqrt(a))
-            for (cx, cy), a in zip(cms, areas)]
+            for (cx, cy), a in zip(cms, areas[big])]
 
 
 def saturation_distance(x: float, y: float, zones: list) -> tuple:
@@ -626,6 +631,41 @@ def isolated_outliers(flux: np.ndarray, err: np.ndarray, threshold: float = 8.0,
     return out
 
 
+def window_periods(t: np.ndarray, min_power: float = 0.03, max_peaks: int = 5) -> list:
+    """
+    Periods of the strongest peaks of the spectral window of the sampling times t (e.g. alternation or
+    repetition of exposures in the dither pattern), shorter than a third of the span. Systematics that
+    repeat with the sampling show up at these periods and at their integer multiples.
+    """
+    from astropy.timeseries import LombScargle
+    t = np.sort(np.asarray(t, dtype=float))
+    t = t[np.isfinite(t)]
+    if len(t) < 20:
+        return []
+    span = t[-1] - t[0]
+    dt = np.median(np.diff(t))
+    if not (span > 0 and dt > 0):
+        return []
+    freq = np.linspace(3.0 / span, 0.5 / dt, int(min(400000, 20 * span / dt)))
+    w = LombScargle(t, np.ones_like(t), fit_mean=False, center_data=False).power(freq)
+    from scipy.signal import find_peaks
+    pk, _ = find_peaks(w, height=min_power)
+    pk = pk[np.argsort(-w[pk])][:max_peaks]
+    return [float(1.0 / freq[k]) for k in pk]
+
+
+def is_sampling_harmonic(period: float, periods: list, tolerance: float = 0.002, max_multiple: int = 30) -> bool:
+    """Whether period is within tolerance (fractional) of an integer multiple (up to max_multiple) of one of
+    the window periods."""
+    if not np.isfinite(period) or not periods:
+        return False
+    for pw in periods:
+        k = np.round(period / pw)
+        if 1 <= k <= max_multiple and abs(period - k * pw) <= tolerance * period:
+            return True
+    return False
+
+
 def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.ndarray = None,
                  phase_y: np.ndarray = None, params: dict = None, dither_x: np.ndarray = None,
                  dither_y: np.ndarray = None) -> dict:
@@ -658,7 +698,7 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     out = dict(n=int(ok.sum()), n_spikes=int(spikes.sum()), n_outlying=0, mean=np.nan, coherence_amplitude=np.nan,
                coherence_phase=np.nan, skewness=np.nan, shape="", period_doubled=False, chi2nu=np.nan, amplitude=np.nan, z_lag=np.nan, period=np.nan,
                ls_power=np.nan, fap=np.nan, dither_r2=np.nan, dither_group_r2=np.nan, dither_group_chance=np.nan,
-               single=False, single_sign=0, single_start=np.nan, error_scale=1.0,
+               single=False, single_sign=0, single_start=np.nan, error_scale=1.0, sampling_harmonic=False,
                single_end=np.nan, **{"class": "weak"})
     if ok.sum() < 20:
         out["class"] = "too few points"
@@ -713,10 +753,15 @@ def characterise(t: np.ndarray, flux: np.ndarray, err: np.ndarray, phase_x: np.n
     out.update(single=single, single_sign=sign, single_start=t1, single_end=t2)
 
     dg, dc = out["dither_group_r2"], out["dither_group_chance"]
+    out["sampling_harmonic"] = is_sampling_harmonic(out["period"], p.get("window_periods") or [])
     if np.isfinite(out["dither_r2"]) and out["dither_r2"] > p["artefact_r2"]:
         cls = "artefact?"
     elif np.isfinite(dg) and dg > p["dither_group_r2"] and dg > 3.0 * dc:
         cls = "artefact?"
+    elif (out["fap"] < p["fap_max"] and out["period"] * p["min_cycles"] < span and not single
+          and (out["z_lag"] > p["periodic_z_lag"] or out["shape"] == "dips") and out["sampling_harmonic"]):
+        # (systematics that repeat with the exposure sequence)
+        cls = "sampling harmonic"
     elif (out["fap"] < p["fap_max"] and out["period"] * p["min_cycles"] < span and not single
           and (out["z_lag"] > p["periodic_z_lag"] or out["shape"] == "dips")):
         # (a well-sampled periodic signal is correlated from epoch to epoch; eclipses may be too short to be)

@@ -172,7 +172,9 @@ scatter. Light-curve uncertainties smaller than the point-to-point scatter are s
 the classes are relative to the real noise. Periodic candidates are also checked against the dither pattern
 (class `artefact?`), periods shorter than
 `min_period_cadences` (4) cadences are not searched, and periods shared by many candidates are classed
-`common period`.
+`common period`; periods at a multiple of a period of the exposure sequence (a peak of the spectral window of
+the observation times) are classed `sampling harmonic`. Sections already done are skipped unless `--redo`, so an
+interrupted run carries on where it stopped, and a section that fails is reported and skipped.
 
 Use the ePSF (`"psf_file"`); options go in a `"variables"` block, e.g. `"variables": {"threshold": 10}`; see
 `dazzle/variability.py` (`DEFAULTS`). `DAZZLE_PROCESSES` sets the number of sections processed at once.

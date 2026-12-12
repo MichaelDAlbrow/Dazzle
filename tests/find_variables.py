@@ -2,7 +2,10 @@
 Find and characterise variable stars of all kinds (periodic, stochastic, single events) in the difference
 images of a test_difference_images.py run.
 
-    python find_variables.py config.json
+    python find_variables.py config.json [--redo]
+
+Sections already done (variables/done exists) are not repeated unless --redo, so an interrupted run carries on
+where it stopped; a section that fails (e.g. missing difference images) is reported and skipped.
 
 Uses the same configuration file; the PSF is "psf_file" (ideally the empirical ePSF from make_epsf.py).
 Options may be set in a "variables" block, e.g. "variables": {"threshold": 8} (see dazzle.variability.DEFAULTS).
@@ -12,11 +15,14 @@ For every section, in <output_dir>_i_j/variables/:
                           SIG_CHI2, CHI2NU, ZLAG, MEAN and NEPOCH extensions
     candidates.fits       the candidates with their statistics, period and class
     var_NNNN.phot         light curves (time, flux, error, chi2, MJD)
-    var_NNNN.png          light curve, folded light curves and periodogram (not for class 'weak')
+    var_NNNN.png          light curve, folded light curves, periodogram, reference cutout, RA/Dec and median
+                          flux (for every candidate with at least 10 measurements)
 
 Classes: 'periodic', 'single event (brightening)', 'single event (dimming)', 'variable', 'excess scatter'
 (more scatter than the errors, but neither correlated in time nor with outlying epochs: usually residuals on
-bright stars), 'weak' (not confirmed by the light curve), 'artefact?' (the variability follows the dither sub-pixel phase) and
+bright stars), 'weak' (not confirmed by the light curve), 'artefact?' (the variability follows the dither sub-pixel
+phase or pointing), 'sampling harmonic' (periodic at a multiple of a period of the exposure sequence), 'too few
+points', 'common period' (a period shared with several other candidates of the run) and
 'near saturated star' (a non-periodic candidate within the zone of difference-image residuals around a
 saturated star; periodic ones there keep their class, with near_saturated = True).
 and for the whole run, in <output_dir>/:
@@ -30,6 +36,7 @@ a quarter of the CPUs: each process holds all the difference images of its secti
 import os
 import sys
 import time
+import warnings
 
 import numpy as np
 
@@ -45,6 +52,26 @@ from astropy.table import Table, vstack  # noqa: E402
 from context import utils, photometry, variability, image_io, epsf  # noqa: E402
 
 CADENCE = 15.0  # minutes; only used if the difference images carry no exposure times
+
+
+def run_section(config: dict, psf_file: str, zones: list, redo: bool, label: str, origin: tuple, ranges: tuple,
+                reference: tuple = None) -> Table | None:
+    """process_section, unless it has been done already (and not redo); a failure in one section (e.g. missing
+    difference images) is reported and does not stop the others."""
+    out = f"{config['output_dir']}{label}/variables"
+    if not redo and os.path.isfile(f"{out}/done"):
+        print(f"{label}: done before (--redo to repeat)")
+        return Table.read(f"{out}/candidates.fits") if os.path.isfile(f"{out}/candidates.fits") else None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            t = process_section(config, psf_file, zones, label, origin, ranges, reference)
+    except Exception as e:  # noqa: BLE001
+        print(f"{label}: FAILED: {type(e).__name__}: {e}")
+        return None
+    with open(f"{out}/done", "w") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
+    return t
 
 
 def process_section(config: dict, psf_file: str, zones: list, label: str, origin: tuple, ranges: tuple,
@@ -116,6 +143,8 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
     else:
         t_days = np.arange(len(images)) * CADENCE / 1440.0
         mjd = np.full(len(images), np.nan)
+    # periods of the exposure sequence, whose harmonics systematics share
+    p["window_periods"] = variability.window_periods(t_days)
     dx = np.array([im.dx_int + im.dx_sub for im in images])
     dy = np.array([im.dy_int + im.dy_sub for im in images])
     psf_grid = photometry.read_psf_grid(psf_file)
@@ -179,7 +208,7 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
                           f"median flux {info['median_flux']:.2f} (reference {ref_flux:.2f} + median difference {med_diff:.2f})\n"
                           f"class {info['class']}, period {info['period'] * 24:.5f} h\n"
                           f"t(min)  flux  err_flux  chi2  mjd_mid(UTC)")
-        if info["class"] != "weak":
+        if np.sum(np.isfinite(r["flux"])) >= 10:
             cut, ext = (variability.reference_cutout(ref_os, reference[0], xd, yd, p["cutout_half_width"])
                         if ref_os is not None else (None, None))
             lines = [f"{label} {name}",
@@ -242,6 +271,7 @@ def summary_plot(f_name: str, t: Table, config: dict) -> None:
 
 if __name__ == "__main__":
 
+    redo = "--redo" in sys.argv[2:]
     config_data = utils.read_config(utils.find_config(sys.argv[1], __file__))
     config_data.setdefault("image_splits", 1)
     config_data.setdefault("difference_image_iterations", 5)
@@ -281,9 +311,9 @@ if __name__ == "__main__":
     t_start = time.time()
     if MAX_PARALLEL_PROCESSES > 1 and len(labels) > 1:
         with Pool(min(len(labels), MAX_PARALLEL_PROCESSES)) as pool:
-            tables = pool.starmap(partial(process_section, config_data, psf_file, zones), zip(labels, origins, ranges, references))
+            tables = pool.starmap(partial(run_section, config_data, psf_file, zones, redo), zip(labels, origins, ranges, references))
     else:
-        tables = [process_section(config_data, psf_file, zones, *args) for args in zip(labels, origins, ranges, references)]
+        tables = [run_section(config_data, psf_file, zones, redo, *args) for args in zip(labels, origins, ranges, references)]
 
     tables = [t for t in tables if t is not None and len(t)]
     if not tables:

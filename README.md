@@ -178,6 +178,11 @@ interrupted run carries on where it stopped, and a section that fails is reporte
 variables (classes `periodic`, `single event`, `variable`) are in `variables/`, those of the other candidates in
 `variables/rejected/`.
 
+`tests/collect_variables.py config.json [more configs] [--dest DIR] [--all]` copies the light curves and plots
+of the likely variables of all sections into one directory, named `<field><split>_var_NNNN` (e.g.
+`wfi02_f146_3_4_var_0001.png`), with an index `variables_index.csv` (class, period, position, RA/Dec, median
+flux); `--all` also copies the rejected candidates into `DIR/rejected/`.
+
 Use the ePSF (`"psf_file"`); options go in a `"variables"` block, e.g. `"variables": {"threshold": 10}`; see
 `dazzle/variability.py` (`DEFAULTS`). `DAZZLE_PROCESSES` sets the number of sections processed at once.
 Output, in `<output_dir>`: `variables.fits` (all candidates with positions, RA/Dec, significances, periods,

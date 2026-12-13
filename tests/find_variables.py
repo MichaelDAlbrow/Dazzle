@@ -14,10 +14,10 @@ For every section, in <output_dir>_i_j/variables/:
     var_maps.fits         detection significance map (primary: the larger of the two channels), with SIG_LAG,
                           SIG_CHI2, CHI2NU, ZLAG, MEAN and NEPOCH extensions
     candidates.fits       the candidates with their statistics, period and class
-    var_NNNN.phot         light curves (time, flux, error, chi2, MJD)
+    var_NNNN.phot         light curves (time, flux, error, chi2, MJD); those of classes other than periodic,
+                          single event and variable are in rejected/, as are their plots
     var_NNNN.png          light curve, folded light curves, periodogram, reference cutout, RA/Dec and median
-                          flux (for every candidate with at least 10 measurements); those of classes other than
-                          periodic, single event and variable are in rejected/
+                          flux (for every candidate with at least 10 measurements)
 
 Classes: 'periodic', 'single event (brightening)', 'single event (dimming)', 'variable', 'excess scatter'
 (more scatter than the errors, but neither correlated in time nor with outlying epochs: usually residuals on
@@ -56,7 +56,7 @@ from context import utils, photometry, variability, image_io, epsf  # noqa: E402
 CADENCE = 15.0  # minutes; only used if the difference images carry no exposure times
 
 
-# classes whose plots go in variables/ (the rest go in variables/rejected/)
+# classes whose light curves and plots go in variables/ (the rest go in variables/rejected/)
 LIKELY = ("periodic", "single event (brightening)", "single event (dimming)", "variable")
 
 def run_section(config: dict, psf_file: str, zones: list, redo: bool, label: str, origin: tuple, ranges: tuple,
@@ -87,7 +87,7 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
     out = f"{section_dir}/variables"
     os.makedirs(out, exist_ok=True)
     # (light curves and plots of an earlier run of this section would be mixed with the new ones)
-    for f in glob.glob(f"{out}/var_*.p*") + glob.glob(f"{out}/rejected/var_*.png"):
+    for f in glob.glob(f"{out}/var_*.p*") + glob.glob(f"{out}/rejected/var_*.p*"):
         os.remove(f)
 
     files = utils.difference_image_files(config, section_dir, int(config["difference_image_iterations"]))
@@ -209,7 +209,10 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
         info["reference_flux"] = ref_flux
         info["median_difference_flux"] = med_diff
         info["median_flux"] = ref_flux + med_diff
-        np.savetxt(f"{out}/{name}.phot", np.column_stack([t_days * 1440.0, r["flux"], r["err_flux"], r["chi2"], mjd]),
+        # light curves and plots of likely variables in variables/, of the rest in variables/rejected/
+        pdir = out if info["class"] in LIKELY else f"{out}/rejected"
+        os.makedirs(pdir, exist_ok=True)
+        np.savetxt(f"{pdir}/{name}.phot", np.column_stack([t_days * 1440.0, r["flux"], r["err_flux"], r["chi2"], mjd]),
                    fmt="%12.4f %14.5f %12.5f %12.4f %16.8f",
                    header=f"{label} {name}: reference position {x:.3f} {y:.3f}, detector {origin[0] + x:.3f} {origin[1] + y:.3f}, "
                           f"RA {ra:.6f} Dec {dec:.6f}\n"
@@ -238,9 +241,6 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
                       f"class  {info['class']}",
                       f"significance {float(c['significance']):.1f} ({c['channel']})",
                       f"error scale  {info.get('error_scale', 1.0):.2f}"]
-            # plots of likely variables in variables/, of the rest in variables/rejected/
-            pdir = out if info["class"] in LIKELY else f"{out}/rejected"
-            os.makedirs(pdir, exist_ok=True)
             variability.plot_candidate(f"{pdir}/{name}.png", t_days * 24.0, r["flux"], r["err_flux"], info,
                                        title=f"{label} {name} at detector ({xd:.1f}, {yd:.1f})",
                                        cutout=cut, extent=ext, position=(xd, yd), lines=lines)
@@ -344,6 +344,13 @@ if __name__ == "__main__":
         t["class"][t["common_period"]] = "common period"
         if t["common_period"].any():
             print(f"{t['common_period'].sum()} periodic candidates share their period with many others: class 'common period'")
+            for row in t[t["common_period"]]:
+                vdir = f"{config_data['output_dir']}{row['section']}/variables"
+                os.makedirs(f"{vdir}/rejected", exist_ok=True)
+                for ext in ("phot", "png"):
+                    src = f"{vdir}/{row['name']}.{ext}"
+                    if os.path.isfile(src):
+                        os.replace(src, f"{vdir}/rejected/{row['name']}.{ext}")
 
     # sky positions from the reference (first) image's WCS
     try:

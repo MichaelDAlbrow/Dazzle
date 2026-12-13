@@ -16,7 +16,8 @@ For every section, in <output_dir>_i_j/variables/:
     candidates.fits       the candidates with their statistics, period and class
     var_NNNN.phot         light curves (time, flux, error, chi2, MJD)
     var_NNNN.png          light curve, folded light curves, periodogram, reference cutout, RA/Dec and median
-                          flux (for every candidate with at least 10 measurements)
+                          flux (for every candidate with at least 10 measurements); those of classes other than
+                          periodic, single event and variable are in rejected/
 
 Classes: 'periodic', 'single event (brightening)', 'single event (dimming)', 'variable', 'excess scatter'
 (more scatter than the errors, but neither correlated in time nor with outlying epochs: usually residuals on
@@ -33,6 +34,7 @@ The number of sections processed at once is DAZZLE_PROCESSES (environment variab
 a quarter of the CPUs: each process holds all the difference images of its section.
 """
 
+import glob
 import os
 import sys
 import time
@@ -53,6 +55,9 @@ from context import utils, photometry, variability, image_io, epsf  # noqa: E402
 
 CADENCE = 15.0  # minutes; only used if the difference images carry no exposure times
 
+
+# classes whose plots go in variables/ (the rest go in variables/rejected/)
+LIKELY = ("periodic", "single event (brightening)", "single event (dimming)", "variable")
 
 def run_section(config: dict, psf_file: str, zones: list, redo: bool, label: str, origin: tuple, ranges: tuple,
                 reference: tuple = None) -> Table | None:
@@ -81,6 +86,9 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
     section_dir = f"{config['output_dir']}{label}"
     out = f"{section_dir}/variables"
     os.makedirs(out, exist_ok=True)
+    # (light curves and plots of an earlier run of this section would be mixed with the new ones)
+    for f in glob.glob(f"{out}/var_*.p*") + glob.glob(f"{out}/rejected/var_*.png"):
+        os.remove(f)
 
     files = utils.difference_image_files(config, section_dir, int(config["difference_image_iterations"]))
     if not files:
@@ -230,7 +238,10 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
                       f"class  {info['class']}",
                       f"significance {float(c['significance']):.1f} ({c['channel']})",
                       f"error scale  {info.get('error_scale', 1.0):.2f}"]
-            variability.plot_candidate(f"{out}/{name}.png", t_days * 24.0, r["flux"], r["err_flux"], info,
+            # plots of likely variables in variables/, of the rest in variables/rejected/
+            pdir = out if info["class"] in LIKELY else f"{out}/rejected"
+            os.makedirs(pdir, exist_ok=True)
+            variability.plot_candidate(f"{pdir}/{name}.png", t_days * 24.0, r["flux"], r["err_flux"], info,
                                        title=f"{label} {name} at detector ({xd:.1f}, {yd:.1f})",
                                        cutout=cut, extent=ext, position=(xd, yd), lines=lines)
         rows.append(dict(section=label, name=name, x_ref=x, y_ref=y, x_det=origin[0] + x, y_det=origin[1] + y,

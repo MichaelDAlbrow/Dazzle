@@ -70,6 +70,7 @@ DEFAULTS = dict(
                                 #   correlated noise reaches 5-7), or chi2nu > 2 with 3 outlying epochs
     periodic_z_lag=3.0,         # class 'periodic' also needs z_lag above this, or a light curve with dips
     cutout_half_width=20.0,     # plots: cutout of the oversampled reference, native pixels each side of the star
+    sample_coverage=0.99,       # stars that set the normal level: measured in at least this fraction of the images
     min_points_fraction=0.5,    # fewer valid epochs than this fraction of the images: 'too few points'
     chi2_log=True,              # brightness normalisation of chi^2 in log10 where the typical chi2nu is above
                                 #   2-4 (bright stars: their scatter in chi^2 is multiplicative)
@@ -357,7 +358,10 @@ def significance_map(maps: dict, params: dict = None) -> tuple:
             use = valid   # (most of the section near saturated stars: keep them all)
         # sample: the centres of stars (and, on the sky, noise peaks), where the statistics are not biased
         # upwards as at their own maxima
-        sample = use & (maximum_filter(snr, size=size) == snr)
+        # (with every epoch: next to masked regions the uncertainties, and so the apparent brightness, are
+        # raised where there is no star)
+        full = maps["n"] >= p["sample_coverage"] * maps["n_images"]
+        sample = use & full & (maximum_filter(snr, size=size) == snr)
         s_lag = _binned_scale(maps["z_lag"], snr, valid, sample, quadratic=False)
         s_chi, m_chi = _binned_scale(maps["chi2nu"], snr, valid, sample, return_median=True)
         if p["chi2_log"]:

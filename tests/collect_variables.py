@@ -1,16 +1,20 @@
 """
-Copy the light curves (.phot) and plots (.png) of the likely variables found by find_variables.py into one
-directory, named <field><split>_var_NNNN, e.g. wfi02_f146_3_4_var_0001.png, where the field is the last part
-of output_dir in the configuration and the split is the section label.
+Copy the light curves (.phot) and plots (.png) of the candidates found by find_variables.py into two
+directories: the likely variables (classes periodic, single event and variable) into DIR, and the rejected
+candidates (every other class) into REJ. Files are named <field><split>_var_NNNN, e.g.
+wfi02_f146_3_4_var_0001.png, where the field is the last part of output_dir in the configuration and the split
+is the section label.
 
-    python collect_variables.py config.json [config2.json ...] [--dest DIR] [--all]
+    python collect_variables.py config.json [config2.json ...] [--dest DIR] [--rejected-dest REJ] [--no-rejected]
 
-Several configuration files (data sets) can be given. Only the likely variables are copied: the classes periodic,
-single event and variable, taken from variables.fits (which includes the run-level 'common period' class) or
-else from the header of each light curve, whichever directory the files are in; --all also copies the other
-candidates, into DIR/rejected/. An index, DIR/variables_index.csv, lists every file copied with its field, split, original
-name, class, period, position, RA/Dec and median flux (from variables.fits where available).
-Default DIR: ./variables_collected.
+Several configuration files (data sets) can be given. The class is taken from variables.fits (which includes
+the run-level 'common period' class) or else from the header of each light curve, whichever directory the files
+are in. Each directory gets an index, DIR/variables_index.csv and REJ/rejected_index.csv, listing every file
+copied with its field, split, original name, class, period, position, RA/Dec, median flux and significance
+(from variables.fits where available).
+
+Default DIR: ./variables_collected; default REJ: DIR followed by _rejected (e.g. ./variables_collected_rejected).
+--no-rejected copies the likely variables only.
 """
 
 import argparse
@@ -43,7 +47,8 @@ def _class_from_phot(vdir: str, name: str) -> str:
     return ""
 
 
-def collect(config_file: str, dest: str, include_rejected: bool = False) -> list:
+def collect(config_file: str, dest: str, rejected_dest: str = None) -> list:
+    """Copy the files of one run; the rejected candidates go to rejected_dest (not copied if None)."""
     config = utils.read_config(utils.find_config(config_file, __file__))
     out_dir = os.path.normpath(config["output_dir"])
     field = os.path.basename(out_dir)
@@ -66,9 +71,9 @@ def collect(config_file: str, dest: str, include_rejected: bool = False) -> list
             r = info.get((split, name))
             cls = str(r["class"]) if r is not None and "class" in r.colnames else _class_from_phot(vdir, name)
             likely = cls in LIKELY
-            if not likely and not include_rejected:
+            if not likely and rejected_dest is None:
                 continue
-            dst_dir = dest if likely else os.path.join(dest, "rejected")
+            dst_dir = dest if likely else rejected_dest
             os.makedirs(dst_dir, exist_ok=True)
             new = f"{field}{split}_{name}"
             for ext in ("phot", "png"):
@@ -82,30 +87,46 @@ def collect(config_file: str, dest: str, include_rejected: bool = False) -> list
             def get(k, missing=float("nan")):
                 return r[k] if r is not None and k in r.colnames else missing
 
-            rows.append(dict(file=os.path.relpath(os.path.join(dst_dir, new), dest), field=field, split=split,
+            rows.append(dict(file=new, field=field, split=split,
                              name=name, rejected=not likely, cls=cls,
                              period_hours=get("period_hours"), x_det=get("x_det"), y_det=get("y_det"),
                              ra=get("ra"), dec=get("dec"), median_flux=get("median_flux"),
                              significance=get("significance")))
     print(f"{field}: {sum(not r['rejected'] for r in rows)} variables"
-          + (f", {sum(r['rejected'] for r in rows)} rejected" if include_rejected else "")
+          + (f", {sum(r['rejected'] for r in rows)} rejected" if rejected_dest is not None else "")
           + f" from {len(glob.glob(f'{out_dir}_*/variables'))} sections")
     return rows
+
+
+def write_index(rows: list, f_name: str) -> None:
+    if rows:
+        t = Table(rows=rows)
+        t.rename_column("cls", "class")
+        t.remove_column("rejected")
+        t.write(f_name, format="ascii.csv", overwrite=True)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("configs", nargs="+", help="configuration file(s) of the find_variables.py runs")
-    ap.add_argument("--dest", default="variables_collected", help="directory to copy to")
-    ap.add_argument("--all", action="store_true", help="also copy the rejected candidates, into DEST/rejected/")
+    ap.add_argument("--dest", default="variables_collected", help="directory for the likely variables")
+    ap.add_argument("--rejected-dest", help="directory for the rejected candidates (default: DEST_rejected)")
+    ap.add_argument("--no-rejected", action="store_true", help="do not copy the rejected candidates")
+    ap.add_argument("--all", action="store_true", help=argparse.SUPPRESS)   # (old option: now the default)
     args = ap.parse_args()
 
-    os.makedirs(args.dest, exist_ok=True)
+    dest = os.path.normpath(args.dest)
+    rej = None if args.no_rejected else os.path.normpath(args.rejected_dest or f"{dest}_rejected")
+    os.makedirs(dest, exist_ok=True)
+    if rej is not None:
+        os.makedirs(rej, exist_ok=True)
     rows = []
     for c in args.configs:
-        rows += collect(c, args.dest, args.all)
-    if rows:
-        t = Table(rows=rows)
-        t.rename_column("cls", "class")
-        t.write(os.path.join(args.dest, "variables_index.csv"), format="ascii.csv", overwrite=True)
-    print(f"{len(rows)} copied to {args.dest} (index: variables_index.csv)")
+        rows += collect(c, dest, rej)
+    good = [r for r in rows if not r["rejected"]]
+    bad = [r for r in rows if r["rejected"]]
+    write_index(good, os.path.join(dest, "variables_index.csv"))
+    print(f"{len(good)} likely variables copied to {dest} (index: variables_index.csv)")
+    if rej is not None:
+        write_index(bad, os.path.join(rej, "rejected_index.csv"))
+        print(f"{len(bad)} rejected candidates copied to {rej} (index: rejected_index.csv)")

@@ -76,13 +76,24 @@ class Section:
     """One image section: its oversampled image and how its samples map onto detector coordinates."""
 
     def __init__(self, label: str, directory: str, oversampled_file: str, x0: int, y0: int,
-                 xrange: tuple, yrange: tuple, oversample: int):
+                 xrange: tuple, yrange: tuple, oversample: int, core: tuple = None):
         self.label = label
         self.directory = directory
         self.oversampled_file = oversampled_file
         self.x0, self.y0 = int(x0), int(y0)  # detector position of the section's first pixel
         self.xrange, self.yrange = (int(xrange[0]), int(xrange[1])), (int(yrange[0]), int(yrange[1]))
         self.oversample = int(oversample)
+        # The section's own tile of the detector (x0, x1, y0, y1, detector pixels, end exclusive). Sections
+        # overlap their neighbours; a source belongs to the section whose core contains it. Runs made before
+        # sections overlapped have no core: it is then the output range.
+        if core is None:
+            core = (self.x0 + self.xrange[0], self.x0 + self.xrange[1], self.y0 + self.yrange[0], self.y0 + self.yrange[1])
+        self.core = tuple(int(c) for c in core)
+
+    def in_core(self, x, y):
+        """Whether detector positions (x, y) are in this section's core (pixel centres at integers)."""
+        x, y = np.asarray(x), np.asarray(y)
+        return ((x >= self.core[0] - 0.5) & (x < self.core[1] - 0.5) & (y >= self.core[2] - 0.5) & (y < self.core[3] - 0.5))
 
     @property
     def shape_pixels(self):
@@ -141,7 +152,8 @@ def sections_from_config(config: dict, oversample: int = 10) -> list[Section]:
                 dx, dy = _integer_offsets(directory)
                 xr = (-int(np.min(dx)) + margin, size_x - int(np.max(dx)) - 1)
                 yr = (-int(np.min(dy)) + margin, size_y - int(np.max(dy)) - 1)
-            sec = Section(label, directory, ofile, x0, y0, xr, yr, os_)
+            core = ((hdr["DZCORX0"], hdr["DZCORX1"], hdr["DZCORY0"], hdr["DZCORY1"]) if "DZCORX0" in hdr else None)
+            sec = Section(label, directory, ofile, x0, y0, xr, yr, os_, core)
             # NAXIS1 is Dazzle's y (the file holds the transpose of the [x, y] array)
             expected = (sec.shape_pixels[1] * os_, sec.shape_pixels[0] * os_)
             if (hdr["NAXIS2"], hdr["NAXIS1"]) != (expected[1], expected[0]):

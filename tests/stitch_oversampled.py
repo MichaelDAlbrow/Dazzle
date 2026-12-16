@@ -10,9 +10,10 @@ oversampled samples, so that output pixel (i, j) (0-based, FITS x = NAXIS1, y = 
     x = DETX0 - 0.5 + (B * i + (B - 1) / 2) / OVERSAMP,   y = DETY0 - 0.5 + (B * j + (B - 1) / 2) / OVERSAMP
 
 (DETX0, DETY0, OVERSAMP and BINNING are in the header). --bin B averages B x B samples (B must divide the
-oversampling factor; e.g. 10 gives native pixels). Pixels outside every section's output range are NaN:
-there are gaps of a few pixels between sections, as each one loses the range of the dither offsets at its
-edges.
+oversampling factor; e.g. 10 gives native pixels). Each section contributes its core (its own tile); with
+overlapping sections (current test_difference_images.py) there are no gaps between them. Pixels outside every
+section's output range are NaN (the outer edges of the detector, and the joins in runs made before sections
+overlapped).
 
 A full detector at 10x oversampling is 40880 x 40880 samples (6.7 GB as 32-bit floats). The file is written
 through a memory map, so this does not need that much memory, but use --bin or --region for something
@@ -107,9 +108,10 @@ def stitch(config_data: dict, binning: int = 1, region: tuple = None, output: st
 
     filled = np.zeros(len(sections), dtype=int)
     for n, (s, e) in enumerate(zip(sections, ext)):
-        # overlap of the section with the region, in detector pixels
-        a0, a1 = max(e[0], X0), min(e[1], X1)
-        b0, b1 = max(e[2], Y0), min(e[3], Y1)
+        # the part of the section's output range in its core (sections overlap their neighbours) and in the
+        # region, in detector pixels
+        a0, a1 = max(e[0], s.core[0], X0), min(e[1], s.core[1], X1)
+        b0, b1 = max(e[2], s.core[2], Y0), min(e[3], s.core[3], Y1)
         if a0 >= a1 or b0 >= b1:
             continue
         img = fits.getdata(s.oversampled_file).astype(np.float32)          # [y, x]

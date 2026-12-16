@@ -30,8 +30,59 @@ from functools import partial
 from context import dazzle, utils, image_io
 
 
-def reduce_image_section(files: list[str], config_data: dict, input_xrange: tuple[int, int],
-                         input_yrange: tuple[int, int], label: str) -> None:
+def refine_iterations(config_data: dict) -> list[int]:
+    """The iterations after which the dither offsets are refined (config "refine_offsets_after")."""
+    n = int(config_data["difference_image_iterations"])
+    it = config_data.get("refine_offsets_after", [k for k in (2, 4) if k < n])
+    return sorted(int(k) for k in it if 0 <= int(k) < n)
+
+
+def load_section(files: list[str], config_data: dict, core_xrange: tuple[int, int], core_yrange: tuple[int, int],
+                 label: str) -> tuple:
+    """
+    Read the images for a section whose core (its tile of the detector) is core_x/yrange, with enough
+    overlap with the neighbouring sections that the output range, which loses the range of the integer
+    dither offsets (and one pixel more on each side for expand_factor > 1 and for offset refinement),
+    still covers the whole core. Only the outer edges of the input range cannot be padded.
+
+    The overlap is config "section_overlap" (pixels) if given, else found from the offsets: start with 8 and
+    re-read with more if the dithers need it. Returns (images, offsets, input_xrange, input_yrange, safety).
+    """
+    full_x, full_y = config_data["input_xrange"], config_data["input_yrange"]
+    margin = 1 if config_data["expand_factor"] > 1.0 else 0
+    safety = 1 if refine_iterations(config_data) else 0
+    fixed = config_data.get("section_overlap")
+    pad = int(fixed) if fixed is not None else 8
+    for attempt in range(3):
+        in_x = (max(full_x[0], core_xrange[0] - pad), min(full_x[1], core_xrange[1] + pad))
+        in_y = (max(full_y[0], core_yrange[0] - pad), min(full_y[1], core_yrange[1] + pad))
+        images = [dazzle.Image(f, in_x, in_y, dq_bad_flags=config_data.get("dq_bad_flags")) for f in files]
+
+        # Offset in pixels between each image and the first one
+        offsets = np.zeros((len(images), 2))
+        for k, im in enumerate(images):
+            offsets[k, :] = im.compute_offset(images[0])
+
+        # padding needed below and above the core on each axis
+        need = max(-min(im.dx_int for im in images), -min(im.dy_int for im in images), 0) + margin + safety
+        need = max(need, max(max(im.dx_int for im in images), max(im.dy_int for im in images), 0) + 1 + safety)
+        short = [(core_xrange[0] - in_x[0] < need and in_x[0] > full_x[0]),
+                 (in_x[1] - core_xrange[1] < need and in_x[1] < full_x[1]),
+                 (core_yrange[0] - in_y[0] < need and in_y[0] > full_y[0]),
+                 (in_y[1] - core_yrange[1] < need and in_y[1] < full_y[1])]
+        if not any(short):
+            break
+        if fixed is not None:
+            print(f"WARNING: {label}: section_overlap {fixed} is less than the {need} pixels the dithers need; "
+                  f"pixels near the section edges will be lost")
+            break
+        pad = need + 2
+        print(f"{label}: dithers need {need} pixels of overlap; re-reading with {pad}")
+    return images, offsets, in_x, in_y, safety
+
+
+def reduce_image_section(files: list[str], config_data: dict, core_xrange: tuple[int, int],
+                         core_yrange: tuple[int, int], label: str) -> None:
     output_dir = f"{config_data['output_dir']}{label}"
 
     os.makedirs(output_dir, exist_ok=True)
@@ -43,16 +94,9 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
     else:
         reference_image_range = (0, n_input_images)
 
-    images = [dazzle.Image(f, input_xrange, input_yrange, dq_bad_flags=config_data.get("dq_bad_flags"))
-              for f in files[:n_input_images]]
-
-    #
-    # Compute the offset in pixels between each image and the first one.
-    #
-
-    offsets = np.zeros((len(images), 2))
-    for k, im in enumerate(images):
-        offsets[k, :] = im.compute_offset(images[0])
+    # The images, read over the section's core plus an overlap with its neighbours, and their offsets
+    images, offsets, input_xrange, input_yrange, safety = load_section(files, config_data, core_xrange,
+                                                                       core_yrange, label)
 
     dazzle.plot_offsets(offsets, output_dir=output_dir)
 
@@ -69,11 +113,20 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
     # neighbouring image pixels, so one more pixel of margin is needed on every side. (The original
     # had that margin on the upper side only, and read row/column -1 when the image with the most
     # negative integer offset also had a sub-pixel offset below 0.5 * expand_factor - 1.)
-    margin = 1 if expand_factor > 1.0 else 0
+    # (safety: one more pixel on each side if the offsets are refined, as an integer offset can then change)
+    margin = (1 if expand_factor > 1.0 else 0) + safety
     output_xrange = (int(-min(im.dx_int for im in images)) + margin,
-                     images[0].data.shape[0] - int(max(im.dx_int for im in images)) - 1)
+                     images[0].data.shape[0] - int(max(im.dx_int for im in images)) - 1 - safety)
     output_yrange = (int(-min(im.dy_int for im in images)) + margin,
-                     images[0].data.shape[1] - int(max(im.dy_int for im in images)) - 1)
+                     images[0].data.shape[1] - int(max(im.dy_int for im in images)) - 1 - safety)
+    # (the core must be inside the output range, except at the outer edges of the input range)
+    full_x, full_y = config_data["input_xrange"], config_data["input_yrange"]
+    core_ok = ((input_xrange[0] + output_xrange[0] <= core_xrange[0] or input_xrange[0] == full_x[0])
+               and (input_xrange[0] + output_xrange[1] >= core_xrange[1] or input_xrange[1] == full_x[1])
+               and (input_yrange[0] + output_yrange[0] <= core_yrange[0] or input_yrange[0] == full_y[0])
+               and (input_yrange[0] + output_yrange[1] >= core_yrange[1] or input_yrange[1] == full_y[1]))
+    if not core_ok:
+        print(f"WARNING: {label}: the output range does not cover the whole section core")
 
     # Section geometry, for the files written below (and for dazzle.epsf)
     geometry = {"DZSECX0": (int(input_xrange[0]), "detector x of the section's first pixel"),
@@ -82,6 +135,10 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
                 "DZXR1": (int(output_xrange[1]), "output x range (section pixels), end"),
                 "DZYR0": (int(output_yrange[0]), "output y range (section pixels), start"),
                 "DZYR1": (int(output_yrange[1]), "output y range (section pixels), end"),
+                "DZCORX0": (int(core_xrange[0]), "core (own tile) x start, detector"),
+                "DZCORX1": (int(core_xrange[1]), "core (own tile) x end, detector"),
+                "DZCORY0": (int(core_yrange[0]), "core (own tile) y start, detector"),
+                "DZCORY1": (int(core_yrange[1]), "core (own tile) y end, detector"),
                 "OVERSAMP": (10, "oversampling factor"),
                 "EXPANDF": (float(expand_factor), "basis-function expansion factor")}
 
@@ -99,6 +156,10 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
     theta = None
 
     n_masked_pixels = 1
+
+    refine_after = refine_iterations(config_data)
+    if refine_after:
+        print(f"{label}: dither offsets refined after iteration(s) {[k + 1 for k in refine_after]}")
 
     for iteration in range(config_data["difference_image_iterations"] + 1):
 
@@ -131,16 +192,19 @@ def reduce_image_section(files: list[str], config_data: dict, input_xrange: tupl
                                           iteration=iteration, expand_factor=expand_factor, write_debug_images=False,
                                           write_difference_images=write_difference_images)
 
-            # Mask high residual pixels
-            print(f"Masking high residual pixels for {label}")
-            if iteration % 4 != 0:
+            if iteration in refine_after:
+                # Refine the dither offsets against the current reference (with the outliers masked
+                # in earlier iterations); the next iteration rebuilds the whole reference with them.
+                delta = dazzle.refine_offsets(images)
+                rms = np.sqrt(np.mean(np.sum(delta ** 2, axis=1)))
+                print(f"Refined offsets for {label}: rms change {rms:.4f} px, max {np.abs(delta).max():.4f} px")
+                n_masked_pixels = 1
+            elif iteration > 0:
+                # Mask high residual pixels
+                print(f"Masking high residual pixels for {label}")
                 mask_threshold = 4
                 n_masked_pixels = dazzle.mask_difference_image_residuals(images, threshold=mask_threshold,
                                                                          output_dir=output_dir, iteration=iteration)
-
-            # Refine offsets
-            #if iteration % 4 == 0:
-            #    _ = dazzle.refine_offsets(images)
 
     write_section_catalogue(images, output_dir)
 
@@ -219,6 +283,8 @@ if __name__ == "__main__":
     #   Set up image sections
     #
 
+    # Each section is processed over its tile (core) of the input range plus an overlap with its neighbours
+    # (see load_section), so that no pixels are lost at the joins.
     section_size_x = (config_data["input_xrange"][1] - config_data["input_xrange"][0]) // config_data["image_splits"]
     section_size_y = (config_data["input_yrange"][1] - config_data["input_yrange"][0]) // config_data["image_splits"]
 
@@ -227,9 +293,13 @@ if __name__ == "__main__":
     labels = []
     for i in range(config_data["image_splits"]):
         for j in range(config_data["image_splits"]):
+            # (the last tile on each axis takes any remainder)
+            last = config_data["image_splits"] - 1
             x_ranges.append((config_data["input_xrange"][0] + i * section_size_x,
+                             config_data["input_xrange"][1] if i == last else
                              config_data["input_xrange"][0] + (i + 1) * section_size_x))
             y_ranges.append((config_data["input_yrange"][0] + j * section_size_y,
+                             config_data["input_yrange"][1] if j == last else
                              config_data["input_yrange"][0] + (j + 1) * section_size_y))
             labels.append(f"_{i}_{j}")
 

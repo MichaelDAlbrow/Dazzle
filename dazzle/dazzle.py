@@ -634,7 +634,8 @@ def mask_difference_image_residuals(images: list[Image], threshold: float = 3.0,
     return new_pixels_masked
 
 
-def refine_offsets(images: list[Image], use_vmask: bool = True) -> np.ndarray:
+def refine_offsets(images: list[Image], use_vmask: bool = True, keep_mean: bool = True,
+                   max_step: float = 0.5) -> np.ndarray:
     """
     Computes changes to the offsets defined for each image from the astrometric reference.
 
@@ -645,10 +646,14 @@ def refine_offsets(images: list[Image], use_vmask: bool = True) -> np.ndarray:
       * pixels flagged as outliers (cosmic rays, variables) are excluded (use_vmask);
       * im.vmask_delta is set to None, which makes the next solve_linear call rebuild the whole
         reference image (the original set an all-False array, which rebuilt nothing);
-      * an image with no usable gradient information is skipped instead of raising LinAlgError.
+      * an image with no usable gradient information is skipped instead of raising LinAlgError;
+      * keep_mean: the mean correction over the images is removed, so that the frame of the reference
+        image stays the one given by the WCS (a common shift of all the images is degenerate with a shift
+        of the reference, and would otherwise move the output grid);
+      * corrections larger than max_step pixels (from images with little signal) are not applied.
     """
 
-    delta_xy = np.zeros((len(images), 2))
+    delta_xy = np.full((len(images), 2), np.nan)
 
     A = np.zeros((2, 2))
     b = np.zeros(2)
@@ -675,6 +680,16 @@ def refine_offsets(images: list[Image], use_vmask: bool = True) -> np.ndarray:
         try:
             delta_xy[k, :] = np.linalg.solve(A, b)
         except np.linalg.LinAlgError:
+            continue
+
+    good = np.all(np.isfinite(delta_xy), axis=1) & np.all(np.abs(delta_xy) <= max_step, axis=1)
+    if keep_mean and good.any():
+        delta_xy -= np.mean(delta_xy[good], axis=0)
+    delta_xy[~good] = 0.0
+
+    for k, im in enumerate(images):
+
+        if not good[k]:
             continue
 
         im.dx_subpix -= delta_xy[k, 0]

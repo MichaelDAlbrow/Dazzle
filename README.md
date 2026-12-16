@@ -59,6 +59,20 @@ that the 4088 x 4088 images are split into 16 x (1022 x 1022)
 size, processed in parallel, and with the output sent to different 
 directories.
 
+Each section is read over its own tile (its *core*) plus an overlap with its neighbours, so that the output
+range, which loses the range of the integer dither offsets at each edge, still covers the whole core and
+nothing is lost at the joins (only the outer edges of `input_xrange`/`input_yrange` lose those pixels). The
+overlap is found from the offsets (at least 8 pixels), or set with `"section_overlap"`. The core is recorded in
+the output headers (`DZCORX0`, ...); `stitch_oversampled.py` and `find_variables.py` use each section's core
+only, so sources in the overlaps are not duplicated.
+
+The dither offsets come from the WCS and are refined against the reference image (Eq. 15 of the paper) after
+the iterations listed in `"refine_offsets_after"` (0-based; default `[2, 4]` with the default 5
+`difference_image_iterations`; `[]` turns refinement off). Outlying pixels (cosmic rays, variables) must be
+masked before a refinement, and the reference rebuilt after it, so the default is: build, mask, refine, mask,
+refine, final build. On a simulation with 0.05 px (per axis) errors in the WCS offsets this reduced the offset
+errors from 0.067 to 0.018 px rms, at no extra cost; refining after iterations 2, 4 and 6 of 7 gave 0.015 px.
+
 # Input images from a list
 
 Instead of `"data_dir"` + `"data_root"`, the configuration can name a text file of input images:
@@ -138,8 +152,8 @@ python ~/Packages/Dazzle/tests/stitch_oversampled.py config.json --region 1500 2
 ```
 
 `--bin B` averages B x B samples; `--region X0 X1 Y0 Y1` (detector pixels) cuts out a region. At full resolution
-the whole detector is 6.7 GB (written through a memory map). The gaps of a few pixels between sections, which
-each lose the range of the dither offsets at their edges, are NaN. Output: `<output_dir>/oversampled_stitched.fits`
+the whole detector is 6.7 GB (written through a memory map). Each section contributes its core, so there are no
+gaps between sections (runs made before sections overlapped have NaN gaps of a few pixels at the joins). Output: `<output_dir>/oversampled_stitched.fits`
 or `--output`.
 
 # Variable stars

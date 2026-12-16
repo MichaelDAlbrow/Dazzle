@@ -136,6 +136,12 @@ def process_section(config: dict, psf_file: str, zones: list, label: str, origin
 
     # 2. candidates
     cands = variability.find_candidates(maps, p)
+    # sections overlap their neighbours: keep only the candidates in this section's core
+    if reference is not None and len(cands):
+        keep = reference[0].in_core(origin[0] + np.asarray(cands["x"], float), origin[1] + np.asarray(cands["y"], float))
+        if not keep.all():
+            print(f"{label}: {int((~keep).sum())} candidates outside the section core (in a neighbour's) dropped")
+            cands = cands[keep]
     n_above = int(np.sum(valid & (S >= p["threshold"])))
     print(f"{label}: {len(cands)} candidates above {p['threshold']:g} sigma ({time.time() - t0:.0f} s for the maps)")
     if len(cands) >= p["max_candidates"]:

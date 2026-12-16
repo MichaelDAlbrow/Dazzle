@@ -157,6 +157,7 @@ def reduce_image_section(files: list[str], config_data: dict, core_xrange: tuple
 
     n_masked_pixels = 1
 
+    extra = bool(config_data.get("write_extra_images", False))
     refine_after = refine_iterations(config_data)
     if refine_after:
         print(f"{label}: dither offsets refined after iteration(s) {[k + 1 for k in refine_after]}")
@@ -190,7 +191,11 @@ def reduce_image_section(files: list[str], config_data: dict, core_xrange: tuple
             print(f"Making difference images for {label}")
             dazzle.make_difference_images(images, theta, output_xrange, output_yrange, output_dir=output_dir,
                                           iteration=iteration, expand_factor=expand_factor, write_debug_images=False,
-                                          write_difference_images=write_difference_images)
+                                          write_difference_images=write_difference_images,
+                                          # (diagnostics nothing reads: section copies of the input images
+                                          # a_/m_, outlier masks vm_ and normalised residuals e_)
+                                          write_direct_images=extra and iteration == 0,
+                                          write_residual_images=extra)
 
             if iteration in refine_after:
                 # Refine the dither offsets against the current reference (with the outliers masked

@@ -534,7 +534,7 @@ def evaluate_bipolynomial_basis(theta, xrange: tuple, yrange: tuple, oversample_
 def make_difference_images(images: list[Image], theta: np.ndarray, xrange: tuple, yrange: tuple,
                            output_dir: str = "Results", iteration: int = 0, expand_factor: float = 1.0,
                            write_debug_images: bool = False, write_difference_images: bool = True,
-                           write_direct_images: bool = True) -> None:
+                           write_direct_images: bool = False, write_residual_images: bool = False) -> None:
     """
     Construct and save difference images.
 
@@ -591,6 +591,9 @@ def make_difference_images(images: list[Image], theta: np.ndarray, xrange: tuple
                                                 "DX_SUB": im.dx_subpix, "DY_SUB": im.dy_subpix,
                                                 **image_io.header_cards(getattr(im, "meta", {}))},
                           dtype=OUTPUT_DTYPE)
+        # Diagnostics, not read by any Dazzle script: the outlier mask (vm_) and the residuals in units of
+        # their uncertainty (e_)
+        if (write_difference_images and write_residual_images) or write_debug_images:
             write_as_fits(f"{output_dir}/vm_{iteration:02d}_{base}", im.vmask, dtype=np.uint8)
             with np.errstate(divide="ignore", invalid="ignore"):
                 r = im.mask * r / im.sigma

@@ -66,6 +66,11 @@ overlap is found from the offsets (at least 8 pixels), or set with `"section_ove
 the output headers (`DZCORX0`, ...); `stitch_oversampled.py` and `find_variables.py` use each section's core
 only, so sources in the overlaps are not duplicated.
 
+Only the files that later steps use are written: the final difference images (`d_`), the oversampled image,
+`coverage.fits`, the image catalogue and the offsets. `"write_extra_images": true` also writes diagnostics:
+section copies of the input images and their masks (`a_`, `m_`), the outlier masks (`vm_`) and the residuals
+in units of their uncertainties (`e_`).
+
 The dither offsets come from the WCS and are refined against the reference image (Eq. 15 of the paper) after
 the iterations listed in `"refine_offsets_after"` (0-based; default `[2, 4]` with the default 5
 `difference_image_iterations`; `[]` turns refinement off). Outlying pixels (cosmic rays, variables) must be

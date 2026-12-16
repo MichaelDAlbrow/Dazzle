@@ -154,9 +154,10 @@ def sections_from_config(config: dict, oversample: int = 10) -> list[Section]:
                 yr = (-int(np.min(dy)) + margin, size_y - int(np.max(dy)) - 1)
             core = ((hdr["DZCORX0"], hdr["DZCORX1"], hdr["DZCORY0"], hdr["DZCORY1"]) if "DZCORX0" in hdr else None)
             sec = Section(label, directory, ofile, x0, y0, xr, yr, os_, core)
-            # NAXIS1 is Dazzle's y (the file holds the transpose of the [x, y] array)
-            expected = (sec.shape_pixels[1] * os_, sec.shape_pixels[0] * os_)
-            if (hdr["NAXIS2"], hdr["NAXIS1"]) != (expected[1], expected[0]):
+            # The file holds the transpose of the [x, y] array, so NAXIS1 is Dazzle's x and NAXIS2 its y.
+            # (The comparison was the wrong way round; it only showed with sections that are not square,
+            # which overlapping sections at the detector edges are.)
+            if (hdr["NAXIS1"], hdr["NAXIS2"]) != (sec.shape_pixels[0] * os_, sec.shape_pixels[1] * os_):
                 raise ValueError(f"{ofile}: shape {(hdr['NAXIS1'], hdr['NAXIS2'])} does not match the reconstructed "
                                  f"output range {sec}; check input_xrange, input_yrange, image_splits and expand_factor "
                                  f"in the configuration.")
